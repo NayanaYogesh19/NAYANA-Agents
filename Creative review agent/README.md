@@ -1,43 +1,101 @@
 # Creative Review Agent
 
-Reviews marketing creatives against a client's own brand rules and feedback before they are shared with the client.
+A chat assistant that checks a marketing creative against a client's own brand rules and feedback before the client sees it.
 
-## Status
+## What it does
 
-| Part | Status |
-|---|---|
-| Knowledge repository (structured rules per client) | Built, kept locally |
-| Supabase storage for knowledge | Planned |
-| Review agent | Not started |
+- **Chat, not forms.** Drop a file, answer one or two quick questions, get a review.
+- **Eight standard areas:** logo, colour, typography, layout, imagery, text and names, readability, platform fit.
+- **Marked-up creative** with numbered points. Each shows severity, the fix, and the rule and source behind it.
+- **Verdict:** Ready for Client Review, Needs Improvements, or Major Corrections Required.
+- **Version comparison:** upload a corrected file and see what is fixed, still open and new.
+- **Colour DNA:** the colours measured in the design against the brand palette.
+- **Ask the rulebook** in the chat, set a point aside with a reason, download PDF or HTML reports.
 
-## How it will work
+It supports a human reviewer and does not guarantee client approval.
 
-1. **Upload** a creative and pick its type and platform.
-2. **Retrieve** only the rules that apply to that client and creative type.
-3. **Check** brand, layout, spelling and approved names.
-4. **Report** numbered issues, each with its source, severity and fix.
-5. **Status:** Ready for Client Review, Needs Improvements, or Major Corrections Required.
+## Two layers of checking
 
-The agent supports a human reviewer. It does not guarantee client approval.
+| Layer | Needs a key | Checks |
+|---|---|---|
+| Measured by code | No | Approved names and taglines, fonts (PDF, PPTX), text contrast (PDF), colour palette, size and shape |
+| AI visual review | OpenRouter | Logo, layout, imagery, client feedback, spelling, text inside images |
 
-## Planned stack
+Without the AI layer the app says which areas were not checked and never reports "Ready for Client Review".
 
-Python, FastAPI, OpenRouter (vision model), Supabase (PostgreSQL, pgvector, Storage).
+The AI cannot invent rules: rule IDs it returns are verified, anything without a rule is labelled a reviewer suggestion, and unapproved or advisory rules never rank above "suggestion".
 
-## Setup
+## Run it
+
+Needs Python 3.11+ and Node 18+.
+
+1. Add at least one client folder under `knowledge/clients/` (see [knowledge/README.md](knowledge/README.md)). It is not included in this repository.
+2. Copy `.env.example` to `.env` (`copy` on Windows, `cp` elsewhere) and add your `OPENROUTER_API_KEY`.
+3. On Windows, double-click `run.bat`. Or:
 
 ```
-cp .env.example .env
+pip install -r requirements.txt
+cd web && npm install && npm run build && cd ..
+python server.py              # http://127.0.0.1:8000
 ```
 
-Fill in your own keys in `.env`. There is no application code to run yet.
+## Settings (`.env`)
+
+| Name | Needed | Purpose |
+|---|---|---|
+| `OPENROUTER_API_KEY` | For AI visual review | Your OpenRouter key |
+| `OPENROUTER_MODEL` | No | Model to use. Default `anthropic/claude-sonnet-5.5` |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | No | Copy of knowledge and reviews. Server side only |
+| `APP_ACCESS_CODE` | When shared on a network | Code users enter to open the app |
+| `MAX_UPLOAD_MB` | No | Upload limit, default 25 |
+
+## Project layout
+
+```
+server.py        web server and API (FastAPI)
+agent/           knowledge loading, checks, AI review, reports, chat
+web/             chat screen (React, Vite)
+knowledge/       rules per client (records stay local)
+scripts/         copy knowledge to Supabase
+supabase/        database tables
+tests/           automated tests
+```
+
+## Current status
+
+The measured checks, chat, reports and version comparison are covered by tests. The AI visual review and the Supabase copy have not yet been tried against the live services.
+
+## Files you can review
+
+PNG, JPG, WEBP, PDF and PPTX, up to 25 MB. PowerPoint is checked for text and fonts only; export to PDF for a visual review. Video is not supported.
+
+## Security and privacy
+
+- Keys are read from `.env` only, which git ignores.
+- The server answers only on this computer unless `APP_ACCESS_CODE` is set.
+- Uploads are validated, and the original file is saved read-only and never edited.
+- Each client's knowledge and reviews are kept in separate folders.
+- With the AI layer on, the creative, its caption, the applicable rules and the logo files are sent to OpenRouter.
+
+## Supabase (optional)
+
+Run `supabase/schema.sql`, add the two Supabase values to `.env`, then:
+
+```
+python scripts/push_knowledge.py <client-folder> --dry-run
+python scripts/push_knowledge.py <client-folder>
+```
+
+Reviews are then also copied to Supabase. The app still reads rules from the local files.
+
+## Tests
+
+```
+python -m unittest discover tests
+```
+
+Tests use a made-up client, so no real client data is needed.
 
 ## What is not in this repository
 
-Client knowledge records, source documents, creatives and presentations are confidential and are excluded by `.gitignore`. Keys and credentials are never committed.
-
-## Knowledge record types
-
-Official Brand Rule, Client Feedback, Approved Client Preference, Competitor Reference, Industry Best Practice, Internal Discussion, Pending Verification.
-
-Rules are never invented, conflicts between sources are flagged, and old versions are kept when a rule changes.
+Client knowledge records, source documents, creatives and presentations are confidential and excluded by `.gitignore`.

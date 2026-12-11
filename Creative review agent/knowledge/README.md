@@ -1,6 +1,6 @@
 # Knowledge Repository
 
-Client requirements for creative review. The review agent (not built yet) reads from here.
+Client requirements for creative review. The review agent reads from here.
 
 ## Layout
 
@@ -69,14 +69,7 @@ An approved client preference is recorded as `client_feedback` with `approval_st
 - Answer a question: fill `answer`, `answered_by`, `answered_on`, set `status: resolved`, then update the affected records.
 - New client: add `clients/<name>/` with the same files and its own ID prefix.
 
-## Not yet done
-
-- No visual review of the collateral (logo guide reviewed).
-- No competitor post images reviewed.
-- No research on organic LinkedIn or wider industry best practice.
-- Not loaded into a database.
-
 ## Confidentiality
 
-The transcript names partnerships that may not be public. Keep `sources/` and `references/` out of git,
-and check who can see the git repository before committing the records.
+Client folders can hold confidential material. `clients/` is excluded from git; keep it that way in any
+public repository.
