@@ -1,0 +1,20 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Confidential client material: never commit to a public repository
+knowledge/clients/
+*.pdf
+*.pptx
+*.xlsx
+*.html
+
+# Office lock files
+~$*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

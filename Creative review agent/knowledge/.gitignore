@@ -1,0 +1,4 @@
+# Confidential client files stay on this machine only
+clients/*/sources/
+clients/*/references/
+*.html
