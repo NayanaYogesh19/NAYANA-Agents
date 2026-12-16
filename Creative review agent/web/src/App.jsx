@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import AccountMenu from "./AccountMenu.jsx";
 import Chat from "./Chat.jsx";
 import Desk from "./Desk.jsx";
+import Home from "./Home.jsx";
 import BrandPanel from "./Panels.jsx";
 import Rules from "./Rules.jsx";
 import Icon from "./Icon.jsx";
@@ -34,13 +34,12 @@ export default function App() {
   const [sending, setSending] = useState(null); // {id, text} of the request in flight
   const [version, setVersion] = useState(1);
   const [focus, setFocus] = useState(null);
-  const [menu, setMenu] = useState(false); // sidebar on small screens
   const [drawer, setDrawer] = useState(false); // brand profile on small screens
   const [view, setView] = useState("chat"); // which pane a phone shows
   const [rules, setRules] = useState(false); // the account's rule list, over the workspace
+  const [started, setStarted] = useState(false); // "Start review" pressed on the home page
   const [dragging, setDragging] = useState(false);
   const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "light");
-  const [recent, setRecent] = useState({ account: "", items: [] });
   const current = useRef(null);
   const ticket = useRef(0);
 
@@ -63,9 +62,9 @@ export default function App() {
     setSession(null);
     setAccount(id);
     setError("");
-    setMenu(false);
     setDrawer(false);
     setRules(false);
+    setStarted(false);
     setView("chat");
     remember(id);
     try {
@@ -117,15 +116,6 @@ export default function App() {
     try { localStorage.setItem("creative-review-theme", theme); } catch { /* storage is optional */ }
   }, [theme]);
 
-  // this account's earlier reviews, refreshed when a review finishes
-  const reviewed = session?.versions.length ?? 0;
-  useEffect(() => {
-    if (!account) return undefined;
-    let live = true;
-    api.history(account).then((items) => { if (live) setRecent({ account, items }); }).catch(() => {});
-    return () => { live = false; };
-  }, [account, reviewed]);
-
   const refreshAccounts = useCallback(() => { api.info().then(setInfo).catch(() => {}); }, []);
 
   // follow a review while it runs
@@ -161,6 +151,7 @@ export default function App() {
   const send = useCallback((text) => { setView("chat"); return act(text, (id, acc) => api.send(id, acc, text)); }, [act]);
   const upload = useCallback((file) => {
     if (!current.current || current.current.busy) return;
+    setStarted(true);
     const limit = info?.max_mb ?? 25;
     if (active && !active.connected) setError(`No approved brand rules are connected for ${active.name} yet.`);
     else if (!current.current.rules_ok && !current.current.versions.length) setError("Check and save the rules first.");
@@ -183,60 +174,21 @@ export default function App() {
     if (ok) refreshAccounts();
     return ok;
   };
+  // the home page comes first; the rules and upload follow once a review is started
+  const home = !!session && !!active && !started && !session.versions.length && !session.busy;
   const desk = !!session?.upload;
-  const history = recent.account === account ? recent.items : [];
   const dark = theme === "dark";
 
   return (
-    <div className={`app ${desk ? "reviewing" : ""} ${menu ? "menu-open" : ""} ${drawer ? "drawer-open" : ""}`}
+    <div className={`app ${desk ? "reviewing" : ""} ${drawer ? "drawer-open" : ""}`}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
       onDrop={(e) => { e.preventDefault(); setDragging(false); const f = e.dataTransfer.files[0]; if (f) upload(f); }}>
-      <nav className="sidebar" aria-label="Accounts and reviews">
-        <div className="product">
-          <span className="mark-logo"><Icon name="check" size={16} /></span>
-          <h1>Creative Review</h1>
-          <button type="button" className="icon-button side-close" onClick={() => setMenu(false)} aria-label="Close menu">
-            <Icon name="close" />
-          </button>
-        </div>
-        {info && <AccountMenu accounts={info.accounts} active={account} onOpen={refreshAccounts}
-          onSelect={(id) => { if (id !== account) open(id); }} />}
-        <button type="button" className="new-review" onClick={() => open(account, { fresh: true })} disabled={!account}>
-          <Icon name="plus" size={16} /> New review
-        </button>
-        <div className="recent">
-          <h2>Recent reviews</h2>
-          {history.length === 0 ? <p>No reviews yet.</p> : (
-            <ul>
-              {history.map((h) => (
-                <li key={h.id}>
-                  <button type="button" className={session?.id === h.id ? "on" : ""} onClick={() => open(account, { sessionId: h.id })}>
-                    <b>{h.file}</b>
-                    <span><i className={`dot ${h.verdict.key}`} />{h.verdict.label}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-        <div className="side-foot">
-          {info && (
-            <span className={`status ${info.ai ? "on" : "off"}`} title={info.model || "No OpenRouter key set"}>
-              {info.ai ? "AI review on" : "Measured checks only"}
-            </span>
-          )}
-          <button type="button" className="icon-button" onClick={() => setTheme(dark ? "light" : "dark")}
-            title={`Switch to ${dark ? "light" : "dark"} mode`} aria-label={`Switch to ${dark ? "light" : "dark"} mode`}>
-            <Icon name={dark ? "sun" : "moon"} />
-          </button>
-        </div>
-      </nav>
-
       <div className="main">
         <header className="topbar">
-          <button type="button" className="icon-button menu-button" onClick={() => setMenu(true)} aria-label="Open menu">
-            <Icon name="menu" />
+          <button type="button" className="home-button" onClick={() => open(account, { fresh: true })} disabled={!account}
+            title="Home" aria-label="Home">
+            <Icon name="check" size={16} />
           </button>
           <div className="title">
             <b>{active?.name ?? "Creative Review"}</b>
@@ -252,13 +204,17 @@ export default function App() {
               <button type="button" className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Review</button>
             </div>
           )}
-          <button type="button" className={`button ghost rules-button ${rules ? "on" : ""}`} disabled={!active || mustConfirm}
+          {!home && <button type="button" className={`button ghost rules-button ${rules ? "on" : ""}`} disabled={!active || mustConfirm}
             aria-pressed={rules} onClick={() => setRules(!rules)}>
             <Icon name={rules ? "close" : "check"} size={16} /> <span>{rules ? "Close rules" : "Rules"}</span>
-          </button>
+          </button>}
           <button type="button" className="button ghost brand-button" onClick={() => setDrawer(!drawer)} disabled={!active}
             aria-expanded={drawer}>
             <Icon name="brand" size={16} /> <span>Brand profile</span>
+          </button>
+          <button type="button" className="icon-button" onClick={() => setTheme(dark ? "light" : "dark")}
+            title={`Switch to ${dark ? "light" : "dark"} mode`} aria-label={`Switch to ${dark ? "light" : "dark"} mode`}>
+            <Icon name={dark ? "sun" : "moon"} />
           </button>
         </header>
 
@@ -271,7 +227,11 @@ export default function App() {
               setVersion={(v) => { setVersion(v); setFocus(null); }} focus={focus} setFocus={setFocus} onAsk={send}
               onDismiss={(v, n, reason) => act(null, (id, acc) => api.dismiss(id, acc, v, n, reason))} />
           )}
-          {(mustConfirm || rules) && active && (
+          {home && (
+            <Home accounts={info.accounts} account={active} onStart={() => setStarted(true)}
+              onSelect={(id) => { if (id !== account) open(id); }} />
+          )}
+          {!home && (mustConfirm || rules) && active && (
             <Rules key={`rules-${session?.id ?? account}`} account={active} required={mustConfirm} error={error}
               onSave={session ? saveRules : null} />
           )}
@@ -279,7 +239,7 @@ export default function App() {
         </main>
       </div>
 
-      {(menu || drawer) && <div className="scrim" onClick={() => { setMenu(false); setDrawer(false); }} />}
+      {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
       {dragging && <div className="dropveil">{active ? `Drop to review for ${active.name}` : "Drop to review"}</div>}
     </div>
   );

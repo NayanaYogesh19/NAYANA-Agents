@@ -1,7 +1,7 @@
 import React from "react";
 import Icon from "./Icon.jsx";
 
-const AREAS = {
+export const AREAS = {
   Logo: "Present, correct version, untouched",
   Colour: "Brand palette, measured",
   Typography: "Brand fonts and hierarchy",
