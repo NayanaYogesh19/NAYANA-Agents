@@ -14,6 +14,25 @@ A chat assistant that checks a marketing creative against a client's own brand r
 
 It supports a human reviewer and does not guarantee client approval.
 
+## Client accounts
+
+One agent serves every client. Pick the account at the top of the screen; each has its own rules, logo, instructions, conversations, uploads and history.
+
+- One folder under `knowledge/clients/` is one account. The list updates on the next page load, with no rebuild.
+- The browser sends the account ID with every message, upload and set-aside. The server refuses a conversation that belongs to another account.
+- An account with no approved rules is listed as not connected. It cannot review or answer rule questions.
+
+```
+python scripts/manage_account.py list
+python scripts/manage_account.py add acme --id ACM --name "Acme" --logo logo.png
+python scripts/manage_account.py update acme --instructions "Use British English."
+python scripts/manage_account.py disable acme
+```
+
+Then add its rules in `knowledge/clients/acme/records/` (see [knowledge/README.md](knowledge/README.md)). Instructions are used by the AI layer only.
+
+The access code is shared: anyone who can open the app can choose any account.
+
 ## Two layers of checking
 
 | Layer | Needs a key | Checks |

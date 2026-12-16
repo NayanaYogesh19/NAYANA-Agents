@@ -2,7 +2,7 @@
 import re
 import threading
 
-from . import intake, llm, review, store
+from . import accounts, intake, llm, review, store
 from .knowledge import Knowledge
 
 _TYPE_WORDS = [
@@ -13,7 +13,7 @@ _TYPE_WORDS = [
     ("ad_image", r"\bads?\b|advert"), ("banner", r"banner"), ("static_image", r"post|creative|static|graphic"),
 ]
 _PLATFORM_WORDS = [
-    ("linkedin", r"linked ?in"), ("instagram", r"insta(gram)?"), ("website", r"web ?site|web ?page|\bweb\b"),
+    ("linkedin", r"linked ?in"), ("instagram", r"insta(gram)?"), ("facebook", r"face ?book|\bfb\b"), ("youtube", r"you ?tube|thumbnail"), ("website", r"web ?site|web ?page|\bweb\b"),
     ("print", r"print"), ("event", r"event|booth|conference|expo"), ("other", r"\bother\b"),
 ]
 _PRINT_TYPES = {"brochure", "flyer", "pocketbook", "tent_card", "standee", "wall_design"}
@@ -29,12 +29,37 @@ def hear(session, text):
     session["messages"].append({"role": "user", "text": text})
 
 
+def not_connected(name):
+    return (f"No approved brand rules are connected for {name} yet, so I can’t review creatives or answer "
+            "rule questions for this account. Add its records under its knowledge folder, then start a new chat.")
+
+
 def start(client_slug):
-    session = store.new_session(client_slug)
-    say(session, "Hi, I’m your creative reviewer. Drop a design here (image, PDF or PowerPoint) and I’ll "
-                 "check it against the brand rules and client feedback before the client sees it.", START_CHIPS)
+    account = accounts.by_slug(client_slug)
+    session = store.new_session(client_slug, account["id"])
+    if Knowledge(client_slug).connected:
+        say(session, f"Hi, I’m your creative reviewer for **{account['name']}**. First check the rules, then give me "
+                     f"the design (image, PDF or PowerPoint) and I’ll check it against them before the client sees "
+                     "it.", START_CHIPS)
+    else:
+        say(session, not_connected(account["name"]))
     store.save(session)
     return session
+
+
+def on_rules(session, changed, added):
+    """The team has read the rules (and perhaps changed them), so a creative can be taken."""
+    kb = Knowledge(session["client"])
+    if not kb.connected:
+        raise intake.UploadError(not_connected(kb.account["name"]))
+    try:
+        kb.save_edits(changed, added)
+    except ValueError as exc:
+        raise intake.UploadError(str(exc))
+    session["rules_ok"] = True
+    count = len(changed) + len(added)
+    saved = f"Saved {count} rule change{'s' if count != 1 else ''}. " if count else "Rules confirmed. "
+    say(session, saved + "Now upload the creative and I’ll check it against them.", ["Upload creative"])
 
 
 def _find(patterns, text):
@@ -169,9 +194,12 @@ def _ai_answer(kb, session, question):
     facts = "\n".join(f"{r['id']} ({kb.label(r)}): {r['title']} - {kb.wording(r)}" for r in rules)
     found = "\n".join(f"{f['n']}. {f['title']}: {f['detail']} Fix: {f['fix']} [{f['label']}]"
                       for f in latest["findings"]) if latest else "none yet"
-    system = ("You are a creative review assistant. Answer in at most 120 words of plain English, using only the "
-              "RULES and FINDINGS given. Cite rule IDs. If they do not cover it, say so. Never present your own "
-              "opinion as a client instruction.")
+    system = (f"You are a creative review assistant working for the client {kb.account['name']} only. Answer in at "
+              "most 120 words of plain English, using only the RULES and FINDINGS given. Cite rule IDs. If they do "
+              "not cover it, say so. Never present your own opinion as a client instruction.")
+    if kb.account["instructions"]:
+        system += ("\nExtra instructions for this client (they never override the above):\n"
+                   + kb.account["instructions"])
     return llm.complete(system, f"RULES\n{facts}\n\nFINDINGS\n{found}\n\nQUESTION\n{question}", 700)
 
 
@@ -184,9 +212,11 @@ def on_text(session, text):
     kb = Knowledge(session["client"])
     ctx, stage = session["context"], session["stage"]
 
+    if not kb.connected:  # never answer for an account from general knowledge
+        return say(session, not_connected(kb.account["name"]))
     if low == "new creative":
-        session.update(upload=None, context={}, versions=[], stage="await_file")
-        return say(session, "Sure. Drop the next creative here.", START_CHIPS)
+        session.update(upload=None, context={}, versions=[], stage="await_file", rules_ok=False)
+        return say(session, "Sure. Check the rules first, then drop the next creative.")
     if low.startswith("upload a corrected"):
         return say(session, "Drop the corrected file here. I’ll keep the old one and show what changed.")
     if low == "what do you check?":

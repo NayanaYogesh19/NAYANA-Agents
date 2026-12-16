@@ -22,7 +22,7 @@ def available():
 
 
 def image_part(path, edge=1568, background="white"):
-    if str(path).lower().endswith(".svg"):
+    if str(path).lower().endswith((".svg", ".pdf")):  # a PDF is shown by its first page
         with fitz.open(path) as doc:
             zoom = max(1.0, 400 / max(doc[0].rect.width, 1))
             pix = doc[0].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=True)
@@ -44,7 +44,7 @@ def complete(system, content, max_tokens=8000):
         raise LLMError("No OpenRouter key is set.")
     try:
         r = httpx.post(URL, timeout=180, headers={"Authorization": f"Bearer {config.OPENROUTER_API_KEY}"},
-                       json={"model": config.OPENROUTER_MODEL, "max_tokens": max_tokens,
+                       json={"model": config.OPENROUTER_MODEL, "max_tokens": max_tokens, "temperature": 0,
                              "messages": [{"role": "system", "content": system},
                                           {"role": "user", "content": content}]})
     except httpx.HTTPError as exc:

@@ -1,16 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 
-const AREAS = [
-  ["Logo", "present, correct version, untouched"],
-  ["Colour", "brand palette, measured"],
-  ["Typography", "brand fonts and hierarchy"],
-  ["Layout", "space, order, emphasis"],
-  ["Imagery", "style and what to avoid"],
-  ["Text & names", "approved names, spelling"],
-  ["Readability", "contrast you can read"],
-  ["Platform fit", "size and shape"],
-];
-const STATE = { fix: "Fix", look: "Look", pass: "Pass", skipped: "Not checked", part: "Part checked" };
+const STATE = { fix: "Fix", look: "Look", pass: "Pass", skipped: "Not checked", part: "Part checked", none: "No image" };
 const STEPS = [
   "Pulling the rules that apply",
   "Measuring colour, size and format",
@@ -20,42 +10,15 @@ const STEPS = [
   "Writing the verdict",
 ];
 
-export default function Desk({ session, ai, version, setVersion, focus, setFocus, onFile, onAsk, onDismiss }) {
-  const reviews = session?.versions ?? [];
-  const review = !session?.busy && session?.stage !== "await_type" && session?.stage !== "await_platform"
-    && session?.stage !== "await_copy" ? reviews[version - 1] : null;
+export default function Desk({ session, version, setVersion, focus, setFocus, onAsk, onDismiss }) {
+  const reviews = session.versions;
+  const review = !session.busy && !["await_type", "await_platform", "await_copy"].includes(session.stage)
+    ? reviews[version - 1] : null;
 
   if (review) {
     return <Result key={`${session.id}-${version}`} {...{ session, review, version, setVersion, focus, setFocus, onAsk, onDismiss }} />;
   }
-  if (session?.upload) return <Preview session={session} />;
-  return <Empty ai={ai} onFile={onFile} />;
-}
-
-function Empty({ ai, onFile }) {
-  const picker = useRef(null);
-  return (
-    <section className="desk empty">
-      <button className="dropzone" onClick={() => picker.current.click()}>
-        <span className="reticle" aria-hidden="true" />
-        <strong>Put your creative on the desk</strong>
-        <span>Drop, paste or click · PNG, JPG, WEBP, PDF, PPTX</span>
-      </button>
-      <input ref={picker} type="file" hidden accept=".png,.jpg,.jpeg,.webp,.pdf,.pptx"
-        onChange={(e) => { if (e.target.files[0]) onFile(e.target.files[0]); e.target.value = ""; }} />
-      <ol className="areas">
-        {AREAS.map(([name, what]) => (
-          <li key={name}><b>{name}</b><span>{what}</span></li>
-        ))}
-      </ol>
-      {!ai && (
-        <p className="banner">
-          The visual AI review is off. Names, fonts, colour, contrast and size are still checked.
-          Add <code>OPENROUTER_API_KEY</code> to <code>.env</code> to switch it on.
-        </p>
-      )}
-    </section>
-  );
+  return <Preview session={session} />;
 }
 
 function Preview({ session }) {
@@ -86,6 +49,7 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
   const cards = useRef({});
   const findings = review.findings.filter((f) => !area || f.category === area);
   const total = review.pages.length;
+  const checked = review.scorecard.filter((c) => c.state !== "skipped").length;
 
   useEffect(() => {
     const point = review.findings.find((f) => f.n === focus);
@@ -126,14 +90,21 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
       )}
 
       <div className="scorecard">
-        {review.scorecard.map((c) => (
-          <button key={c.key} className={`score ${c.state} ${area === c.key ? "on" : ""}`}
+        {review.scorecard.map((c, i) => (
+          <button key={c.key} style={{ "--i": i }} className={`score ${c.state} ${area === c.key ? "on" : ""}`}
             onClick={() => setArea(area === c.key ? null : c.key)} aria-pressed={area === c.key}>
             <span>{c.name}</span>
             <b>{STATE[c.state]}{c.count ? ` · ${c.count}` : ""}</b>
           </button>
         ))}
       </div>
+
+      {(review.covered?.imagery === "none" || review.imagery_seen?.length > 0) && (
+        <p className="seen">
+          {review.covered?.imagery === "none" ? "No image found in this creative: only text, shapes and the logo."
+            : `Imagery found: ${review.imagery_seen.join("; ")}.`}
+        </p>
+      )}
 
       <div className="split">
         <div className="canvas">
@@ -149,7 +120,7 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
               <img src={`${base}/page/${version}/${page}`} alt={`Page ${page} of ${review.file}`} />
               {review.findings.filter((f) => f.box && f.page === page && !f.dismissed).map((f) => (
                 <button key={f.n} className={`mark ${f.severity} ${focus === f.n ? "on" : ""}`}
-                  style={{ left: `${f.box[0] * 100}%`, top: `${f.box[1] * 100}%`, width: `${f.box[2] * 100}%`, height: `${f.box[3] * 100}%` }}
+                  style={{ left: `${f.box[0] * 100}%`, top: `${f.box[1] * 100}%`, width: `${f.box[2] * 100}%`, height: `${f.box[3] * 100}%`, "--d": `${0.2 + f.box[1] * 1.7}s` }}
                   onClick={() => setFocus(f.n)} aria-label={`Point ${f.n}: ${f.title}`}>
                   <i>{f.n}</i>
                 </button>
@@ -160,16 +131,16 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
           )}
           {review.palette.length > 0 && (
             <div className="palette">
-              <h3>Colour DNA</h3>
+              <h3>Colour analysis</h3>
               <div className="ribbon">
-                {review.palette.map((s) => (
-                  <span key={s.hex} style={{ background: s.hex, flexGrow: Math.max(s.share, 0.03) }}
+                {review.palette.map((s, i) => (
+                  <span key={s.hex} style={{ background: s.hex, flexGrow: Math.max(s.share, 0.03), "--i": i }}
                     title={`${s.hex} · ${Math.round(s.share * 100)}%`} />
                 ))}
               </div>
               <ul>
-                {review.palette.slice(0, 6).map((s) => (
-                  <li key={s.hex}>
+                {review.palette.slice(0, 6).map((s, i) => (
+                  <li key={s.hex} style={{ "--i": i }}>
                     <i style={{ background: s.hex }} />
                     {s.hex} <small>{Math.round(s.share * 100)}%</small>
                     <em className={s.brand ? "brand" : s.neutral ? "neutral" : "off"}>
@@ -186,8 +157,8 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
           {findings.length === 0 && (
             <li className="clean">{area ? "Nothing raised in this area." : "No points in the areas that were checked."}</li>
           )}
-          {findings.map((f) => (
-            <li key={f.n} ref={(el) => (cards.current[f.n] = el)}
+          {findings.map((f, i) => (
+            <li key={f.n} style={{ "--i": i }} ref={(el) => (cards.current[f.n] = el)}
               className={`point ${f.severity} ${focus === f.n ? "on" : ""} ${f.dismissed ? "aside" : ""}`}
               onClick={() => setFocus(f.n)}>
               <span className="num">{f.n}</span>
@@ -222,7 +193,17 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
               </div>
             </li>
           ))}
-          {review.notes.map((n) => <li key={n} className="limit">{n}</li>)}
+          {review.notes.map((n, i) => <li key={n} className="limit" style={{ "--i": findings.length + i + 1 }}>{n}</li>)}
+          <li className="summary" style={{ "--i": findings.length + review.notes.length + 1 }}>
+            <div className="donut" style={{ "--done": (checked / review.scorecard.length) * 100 }}>
+              <span>{checked}/{review.scorecard.length}<small>areas checked</small></span>
+            </div>
+            <ul>
+              {["critical", "major", "minor", "suggestion"].map((s) => (
+                <li key={s} style={{ "--c": `var(--${s})` }}>{s}<b>{review.findings.filter((f) => f.severity === s && !f.dismissed).length}</b></li>
+              ))}
+            </ul>
+          </li>
         </ol>
       </div>
     </section>

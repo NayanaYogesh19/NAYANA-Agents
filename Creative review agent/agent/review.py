@@ -10,7 +10,7 @@ TYPES = {
     "pocketbook": "Pocket book", "tent_card": "Tent card", "standee": "Standee", "wall_design": "Wall design",
     "website_banner": "Web banner", "web_page": "Web page",
 }
-PLATFORMS = {"linkedin": "LinkedIn", "instagram": "Instagram", "website": "Website", "print": "Print",
+PLATFORMS = {"linkedin": "LinkedIn", "instagram": "Instagram", "facebook": "Facebook", "youtube": "YouTube", "website": "Website", "print": "Print",
              "event": "Event", "other": "Other"}
 VERDICTS = {
     "ready": "Ready for Client Review",
@@ -38,10 +38,8 @@ def scorecard(findings, covered):
     cards = []
     for key, name in CATEGORIES:
         live = [f for f in findings if f["category"] == key and not f["dismissed"]]
-        if any(f["kind"] == "violation" and f["severity"] in ("critical", "major") for f in live):
+        if any(f["kind"] == "violation" and f["severity"] != "suggestion" for f in live):
             state = "fix"
-        elif live:
-            state = "look"
         else:
             state = covered.get(key, "skipped")
         cards.append({"key": key, "name": name, "state": state, "count": len(live)})
@@ -66,6 +64,19 @@ def run(kb, meta, context, progress=lambda step: None):
         findings += checks.check_colour(kb, swatches)
         covered["colour"] = "part"  # palette measured; how colour is used needs eyes
 
+    findings += checks.check_measured(kb, rules, meta, images, folder)
+    found, settled = checks.check_logo(kb, rules, images)
+    findings += found
+
+    typed = 0
+    if meta["ext"] not in ("pdf", "pptx"):
+        progress("Measuring the type: size, contrast, hierarchy and margins")
+        found, typed = checks.check_typography(kb, rules, images)
+        findings += found
+        if typed:
+            covered["readability"] = "pass"
+            covered["typography"] = "part"  # measured; the typeface itself is the AI's reading
+
     if meta["ext"] == "pdf":
         progress("Reading fonts and testing contrast")
         found, pages, spans = checks.check_pdf(kb, folder / "original.pdf", images)
@@ -84,6 +95,7 @@ def run(kb, meta, context, progress=lambda step: None):
         notes.append("PowerPoint files are checked for text and fonts only. Export to PDF for a visual review.")
 
     ai_ran, summary, passed, read_by_ai = False, "", [], False
+    imagery_present, imagery_items, people_seen = None, [], None
     if not llm.available():
         notes.append("The AI visual review is off (no OpenRouter key), so logo, layout and imagery were not checked.")
     else:
@@ -95,11 +107,21 @@ def run(kb, meta, context, progress=lambda step: None):
             notes.append(f"The AI visual review did not run: {exc}")
         else:
             summary, passed = result["summary"], result["passed"]
-            findings += result["findings"]
+            # what has been measured as correct is not reopened by the model's opinion
+            findings += [f for f in result["findings"] if f["rule_id"] not in settled
+                         and not ("*logo" in settled and f["category"] == "logo")
+                         # a picture that is not there cannot break an imagery rule
+                         and not (f["category"] == "imagery" and result["imagery_present"] is False)]
+            imagery_present, imagery_items, people_seen = (
+                result["imagery_present"], result["imagery_items"], result["people"])
             if images:
                 ai_ran = True
                 for key in ("logo", "colour", "typography", "layout", "imagery", "copy", "readability"):
+                    if key == "typography" and meta["ext"] not in ("pdf", "pptx"):
+                        continue  # measured, but the typeface itself cannot be read from a picture
                     covered[key] = "pass"
+                # no picture is "No image", never a pass; an answer that did not say is only partly checked
+                covered["imagery"] = "none" if imagery_present is False else "pass" if imagery_present else "part"
             if len(images) > vision.MAX_PAGES:
                 ai_ran = False
                 notes.append(f"The AI looked at the first {vision.MAX_PAGES} pages only.")
@@ -109,6 +131,9 @@ def run(kb, meta, context, progress=lambda step: None):
     progress("Checking names, taglines and buttons")
     for page, text in texts.items():
         findings += checks.check_names(kb, text, page=page, engine="ai" if read_by_ai else "measured")
+    # people can only be confirmed by a person, from their LinkedIn profile
+    people_texts = {**texts, 0: context.get("copy") or ""} if context.get("copy") else texts
+    findings += checks.check_people(kb, people_texts, people_seen)
     if context.get("copy"):
         for f in checks.check_names(kb, context["copy"]):
             f["detail"] = "In your caption: " + f["detail"]
@@ -130,7 +155,7 @@ def run(kb, meta, context, progress=lambda step: None):
         "created": time.strftime("%Y-%m-%d %H:%M"),
         "file": meta["name"], "upload_id": meta["id"], "sha256": meta["sha256"],
         "pages": meta["pages"], "context": context, "findings": unique, "palette": swatches,
-        "covered": covered, "ai_ran": ai_ran, "summary": summary, "notes": notes,
+        "covered": covered, "ai_ran": ai_ran, "imagery_seen": imagery_items, "summary": summary, "notes": notes,
         "rules_checked": len(rules), "passed": passed,
     })
 

@@ -17,9 +17,9 @@ def _path(slug, session_id):
     return config.DATA_DIR / slug / "sessions" / f"{session_id}.json"
 
 
-def new_session(client_slug):
+def new_session(client_slug, account_id):
     session = {
-        "id": uuid.uuid4().hex, "client": client_slug, "created": time.strftime("%Y-%m-%d %H:%M"),
+        "id": uuid.uuid4().hex, "client": client_slug, "account_id": account_id, "created": time.strftime("%Y-%m-%d %H:%M"),
         "messages": [], "stage": "await_file", "upload": None, "context": {}, "versions": [],
         "busy": False, "step": "",
     }
@@ -47,20 +47,29 @@ def save(session):
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(session, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        for attempt in range(5):
+            try:
+                tmp.replace(path)
+                break
+            except PermissionError:  # Windows: a scanner or reader has the file open for a moment
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
 
 def history(client_slug, limit=15):
     items = []
     folder = config.DATA_DIR / client_slug / "sessions"
-    for path in sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []:
-        session = json.loads(path.read_text(encoding="utf-8"))
-        if session["versions"]:
-            last = session["versions"][-1]
-            items.append({"id": session["id"], "file": last["file"], "when": last["created"],
-                          "verdict": last["verdict"], "versions": len(session["versions"])})
-        if len(items) >= limit:
-            break
+    with _lock:  # Windows cannot replace a file while it is being read
+        paths = sorted(folder.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []
+        for path in paths:
+            session = json.loads(path.read_text(encoding="utf-8"))
+            if session["versions"]:
+                last = session["versions"][-1]
+                items.append({"id": session["id"], "file": last["file"], "when": last["created"],
+                              "verdict": last["verdict"], "versions": len(session["versions"])})
+            if len(items) >= limit:
+                break
     return items
 
 

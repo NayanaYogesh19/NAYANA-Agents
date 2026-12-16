@@ -2,6 +2,7 @@
 
 Uses a made-up "demo" client, so no real client data is needed or exposed.
 """
+import importlib.util
 import io
 import json
 import shutil
@@ -13,12 +14,12 @@ from unittest import mock
 
 import fitz
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from agent import checks, config, intake, llm, review, vision
+from agent import checks, config, intake, llm, review, vision, logo
 from agent.knowledge import Knowledge
 
-HEADERS = {"X-Requested-With": "creative-review"}
+HEADERS = {"X-Requested-With": "creative-review", "X-Account-Id": "DEM"}
 
 
 def record(rid, sub, wording, severity="major", authority="official_brand_rule", **extra):
@@ -103,9 +104,9 @@ class NameTests(Base):
     def test_tagline_punctuation_and_plain_phrases(self):
         self.assertIn("punctuation", self.titles("Smart Control Without Guesswork.")[0])
 
-    def test_and_instead_of_ampersand_needs_a_person(self):
+    def test_and_instead_of_ampersand_is_a_decided_finding(self):
         found = checks.check_names(self.kb, "Energy and Utilities")
-        self.assertEqual([f["kind"] for f in found], ["check"])
+        self.assertEqual([(f["kind"], f["severity"]) for f in found], [("violation", "minor")])
 
 
 class RuleTests(Base):
@@ -133,6 +134,111 @@ class RuleTests(Base):
     def test_never_ready_without_the_visual_review(self):
         self.assertEqual(review.verdict([], ai_ran=False), "incomplete")
         self.assertEqual(review.verdict([], ai_ran=True), "ready")
+
+
+class RemovedExampleTests(Base):
+    def test_a_removed_example_is_not_used_again(self):
+        folder = self.tmp / "knowledge" / "demo"
+        (folder / "good.png").write_bytes(png())
+        (folder / "references.yaml").write_text(json.dumps({"assets": [{
+            "id": "A1", "file": "good.png", "title": "Good post", "creative_type": "static_image",
+            "verdict": "approved_example", "approval_status": "approved"}]}), encoding="utf-8")
+        (folder / "records" / "ref.yaml").write_text(json.dumps({"records": [
+            record("DEM-REF-1", "layout", "Follow the good post.", reference_files=["good.png"])]}), encoding="utf-8")
+        kb = Knowledge("demo")
+        self.assertEqual(len(vision._examples(kb, "static_image")), 1)
+        self.assertIn("DEM-REF-1", kb.by_id)
+        self.assertTrue(kb.remove_example("A1"))
+        kb = Knowledge("demo")
+        self.assertEqual(vision._examples(kb, "static_image"), [])
+        self.assertNotIn("DEM-REF-1", kb.by_id)
+        self.assertTrue((folder / "good.png").is_file())
+        kb.restore_examples()
+        self.assertIn("DEM-REF-1", Knowledge("demo").by_id)
+
+
+class GradientTests(Base):
+    def test_a_flat_colour_is_not_the_gradient(self):
+        light, deep = (224, 241, 251), (128, 202, 238)
+        fade = Image.new("RGB", (200, 200))
+        fade.putdata([tuple(round(a + (b - a) * x / 199) for a, b in zip(light, deep))
+                      for _ in range(200) for x in range(200)])
+        fade.save(self.tmp / "fade.png")
+        Image.new("RGB", (200, 200), (208, 235, 254)).save(self.tmp / "flat.png")
+        good = checks._off_gradient(self.tmp / "fade.png", [light, deep])
+        flat = checks._off_gradient(self.tmp / "flat.png", [light, deep])
+        self.assertTrue(good[0] >= .9 and good[1] >= .1 and good[2] >= .08)
+        self.assertLess(flat[2], .08)
+
+
+class TypographyTests(Base):
+    """Type is measured from the pixels: size, contrast, hierarchy and margins."""
+    RULES = [
+        {"id": "T-1", "check": "typography", "metric": "min_size", "params": {"min_px": 20}},
+        {"id": "T-2", "check": "typography", "metric": "contrast",
+         "params": {"normal": 4.5, "large": 3.0, "large_px": 36, "accents": ["#16AEFB"], "accent_min": 2.0}},
+        {"id": "T-3", "check": "typography", "metric": "hierarchy", "params": {"headline_ratio": 1.4, "max_sizes": 5}},
+        {"id": "T-4", "check": "typography", "metric": "margin", "params": {"edge_pct": 4}},
+    ]
+
+    def page(self, lines, background=(232, 245, 252), size=(1080, 1080)):
+        from PIL import ImageFont
+        img = Image.new("RGB", size, background)
+        draw = ImageDraw.Draw(img)
+        for x, y, px, colour, text in lines:
+            draw.text((x, y), text, fill=colour, font=ImageFont.truetype("arialbd.ttf", px))
+        path = self.tmp / "t.png"
+        img.save(path)
+        return path
+
+    def run_check(self, path):
+        found, with_text = checks.check_typography(self.kb, self.RULES, [path])
+        return {f["rule_id"] for f in found}, with_text
+
+    def test_a_well_set_post_passes(self):
+        ids, n = self.run_check(self.page([(80, 120, 90, (0, 40, 104), "AI Trust and Safety"),
+                                           (80, 300, 40, (10, 20, 50), "Trust is built continuously while it runs."),
+                                           (80, 380, 40, (10, 20, 50), "It is earned every single day it operates.")]))
+        self.assertEqual((ids, n), (set(), 1))
+
+    def test_small_pale_text_fails_size_and_contrast(self):
+        ids, _ = self.run_check(self.page([(80, 120, 90, (0, 40, 104), "AI Trust and Safety"),
+                                           (80, 500, 15, (190, 200, 210), "Terms apply. Read the small print here today.")]))
+        self.assertIn("T-1", ids)
+        self.assertIn("T-2", ids)
+
+    def test_no_headline_and_text_at_the_edge(self):
+        same = [(80, 100 + 120 * i, 44, (10, 20, 50), "Every line here is the same size") for i in range(4)]
+        ids, _ = self.run_check(self.page(same))
+        self.assertIn("T-3", ids)
+        ids, _ = self.run_check(self.page([(8, 120, 60, (10, 20, 50), "Text hard against the edge")]))
+        self.assertIn("T-4", ids)
+
+    def test_a_page_with_no_text_is_not_measured(self):
+        ids, n = self.run_check(self.page([]))
+        self.assertEqual((ids, n), (set(), 0))
+
+
+class LogoTests(Base):
+    def test_the_logo_is_read_against_its_background(self):
+        art = Image.new("RGBA", (300, 80), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(art)
+        draw.ellipse((0, 0, 79, 79), outline=(20, 40, 100, 255), width=12)
+        for x in (100, 140, 200, 250):
+            draw.rectangle((x, 15, x + 25, 65), fill=(20, 40, 100, 255))
+        art.save(self.tmp / "art.png")
+
+        def post(background, ink):
+            page = Image.new("RGB", (800, 800), background)
+            small = art.resize((240, 64))
+            page.paste(Image.new("RGB", small.size, ink), (50, 50), small.getchannel("A"))
+            page.save(self.tmp / "post.png")
+            return logo.find(self.tmp / "post.png", self.tmp / "art.png")
+
+        good = post((225, 240, 251), (0, 40, 104))
+        self.assertTrue(good["score"] > .72 and good["dark"] and good["background"] >= 128)
+        white = post((0, 40, 104), (255, 255, 255))
+        self.assertTrue(white["score"] > .72 and not white["dark"] and white["background"] < 128)
 
 
 class UploadTests(Base):
@@ -182,6 +288,14 @@ class ApiTests(Base):
 
     def test_full_conversation_version_compare_and_reports(self):
         sid = self.http.post("/api/session", headers=HEADERS).json()["id"]
+        self.assertEqual(self.upload(sid, png("#00AA00")).status_code, 409)  # rules not saved yet
+        saved = self.http.post(f"/api/session/{sid}/rules", headers=HEADERS, json={
+            "changed": [{"id": "DEM-BRD-3", "text": "Never stretch the logo."}],
+            "added": [{"title": "Calm", "text": "Keep it calm."}]})
+        self.assertTrue(saved.json()["rules_ok"])
+        kb = Knowledge("demo")
+        self.assertEqual(kb.by_id["DEM-BRD-3"]["wording"], "Never stretch the logo.")
+        self.assertEqual(kb.by_id["DEM-USER-001"]["title"], "Calm")
         self.assertEqual(self.upload(sid, png("#00AA00")).json()["stage"], "await_type")
         self.assertEqual(self.say(sid, "yes it is a linkedin post")["stage"], "await_copy")
         asked = self.say(sid, "What is the logo rule?")
@@ -212,7 +326,7 @@ class ApiTests(Base):
     def test_posts_from_other_sites_and_bad_ids_are_refused(self):
         self.assertEqual(self.http.post("/api/session").status_code, 403)
         self.assertEqual(self.http.get("/api/session/../../x").status_code, 404)
-        self.assertEqual(self.http.get("/api/history?client=../..").status_code, 404)
+        self.assertEqual(self.http.get("/api/history?account=../..").status_code, 404)
 
     def test_access_code(self):
         with mock.patch.object(config, "APP_ACCESS_CODE", "open-sesame"):
@@ -235,6 +349,186 @@ class ApiTests(Base):
                 result = review.run(self.kb, meta, context)
         self.assertEqual(result["verdict"]["key"], "incomplete")
         self.assertIn("did not run", result["notes"][0])
+
+
+class PeopleAndImageryTests(Base):
+    def setUp(self):
+        super().setUp()
+        folder = self.tmp / "knowledge" / "demo" / "records"
+        base = {"category": "people", "subcategory": "person", "authority": "team_rule", "check": "person",
+                "severity": "major", "creative_types": ["all"], "platforms": ["all"], "sources": [{"doc": "x"}]}
+        (folder / "people.yaml").write_text(json.dumps({"records": [
+            {**base, "id": "DEM-PPL-0", "title": "Confirm people", "wording": "Compare with the profile."},
+            {**base, "id": "DEM-PPL-1", "title": "Ada Lovelace", "wording": "To confirm.", "names": ["Ada Lovelace"],
+             "profile": "https://example.com/ada"},
+            {**base, "id": "DEM-PPL-2", "title": "Grace Hopper", "wording": "Read.", "names": ["Grace Hopper"],
+             "confirmed_name": "Grace Hopper", "profile": "https://example.com/grace",
+             "status": "name confirmed"}]}), encoding="utf-8")
+        self.kb = Knowledge("demo")
+
+    def run_ai(self, answer):
+        meta = intake.accept("demo", "post.png", png())
+        context = {"type": "static_image", "platform": "linkedin", "copy": ""}
+        with mock.patch.object(config, "OPENROUTER_API_KEY", "test"):
+            with mock.patch.object(llm, "complete", return_value=json.dumps(answer)):
+                return review.run(self.kb, meta, context)
+
+    def test_a_named_person_is_never_passed(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Talk by Ada Lovelace"}], "summary": "ok", "findings": [],
+                              "imagery": {"present": False, "items": []}, "people": [{"name": "Ada Lovelace", "photo": False}]})
+        titles = [f["title"] for f in result["findings"]]
+        self.assertIn("Name not confirmed: Ada Lovelace's profile has not been read", titles)
+        self.assertNotEqual(result["verdict"]["key"], "ready")
+        copy = next(c for c in result["scorecard"] if c["key"] == "copy")
+        self.assertNotEqual(copy["state"], "pass")
+
+    def test_a_confirmed_name_passes_but_a_title_and_photo_are_not_confirmed(self):
+        said = {"pages": [{"page": 1, "text": "Grace Hopper, Admiral"}], "summary": "ok", "findings": [],
+                "imagery": {"present": True, "items": ["photo"]},
+                "people": [{"name": "Grace Hopper", "title": "Admiral", "photo": True}]}
+        titles = [f["title"] for f in self.run_ai(said)["findings"]]
+        self.assertFalse(any("Name not confirmed: Grace" in t or "Name differs" in t for t in titles))
+        self.assertTrue(any(t.startswith("Job title not confirmed") for t in titles))
+        self.assertTrue(any(t.startswith("Photo not confirmed") for t in titles))
+        said["pages"][0]["text"] = "Grace Hoper"
+        again = [f["title"] for f in self.run_ai(said)["findings"]]
+        self.assertTrue(any(t.startswith("Name differs from the profile") for t in again))
+
+    def test_a_misspelt_or_unknown_person_is_raised(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Ada Lovelase and Bob Smith"}], "summary": "ok", "findings": [],
+                              "imagery": {"present": False, "items": []},
+                              "people": [{"name": "Bob Smith", "photo": False}]})
+        titles = " | ".join(f["title"] for f in result["findings"])
+        self.assertIn("Name not confirmed: Ada Lovelace", titles)
+        self.assertIn("Bob Smith is not in the knowledge profiles", titles)
+
+    def test_a_photo_of_a_person_needs_a_profile_check(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Hello"}], "summary": "ok", "findings": [],
+                              "imagery": {"present": True, "items": ["photo of a man"]},
+                              "people": [{"name": None, "photo": True}]})
+        self.assertTrue(any(f["category"] == "imagery" and f["kind"] == "violation" for f in result["findings"]))
+
+    def test_no_picture_is_reported_as_no_image_not_pass(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Hello"}], "summary": "ok", "findings": [{
+            "rule_id": "DEM-BRD-3", "category": "imagery", "verdict": "violation", "severity": "major",
+            "title": "Bad picture", "observation": "x", "fix": "y", "page": 1}],
+            "imagery": {"present": False, "items": []}, "people": []})
+        imagery = next(c for c in result["scorecard"] if c["key"] == "imagery")
+        self.assertEqual(imagery["state"], "none")
+        self.assertFalse(any(f["category"] == "imagery" for f in result["findings"]))
+
+    def test_an_answer_that_does_not_say_is_not_a_pass(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Hello"}], "summary": "ok", "findings": []})
+        self.assertEqual(next(c for c in result["scorecard"] if c["key"] == "imagery")["state"], "part")
+
+    def test_people_never_reach_the_ai_prompt(self):
+        seen = []
+        meta = intake.accept("demo", "post.png", png())
+        with mock.patch.object(config, "OPENROUTER_API_KEY", "test"):
+            with mock.patch.object(llm, "complete", side_effect=lambda system, content, *a: seen.append(content) or "{}"):
+                review.run(self.kb, meta, {"type": "static_image", "platform": "linkedin", "copy": ""})
+        prompt = json.dumps(seen)
+        self.assertNotIn("Ada Lovelace", prompt)
+        self.assertNotIn("example.com/ada", prompt)
+
+
+class AccountTests(Base):
+    """A second account next to the demo one: nothing may cross between them."""
+
+    def setUp(self):
+        super().setUp()
+        other = self.tmp / "knowledge" / "other"
+        (other / "records").mkdir(parents=True)
+        (other / "client.yaml").write_text('client_id: "OTH"\nname: "Other Co"\ninstructions: "Use British English."\n',
+                                           encoding="utf-8")
+        rules = [record("OTH-BRD-1", "logo", "The Other logo sits top left.", client_id="OTH"),
+                 record("DEM-BRD-77", "logo", "A demo logo rule filed in the wrong folder.", client_id="DEM")]
+        (other / "records" / "all.yaml").write_text(json.dumps({"records": rules}), encoding="utf-8")
+        import server
+        self.http = TestClient(server.app)
+
+    def headers(self, account):
+        return {**HEADERS, "X-Account-Id": account}
+
+    def start(self, account):
+        return self.http.post(f"/api/session?account={account}", headers=HEADERS).json()
+
+    def ask(self, sid, account, text="What is the logo rule?"):
+        return self.http.post(f"/api/session/{sid}/message", json={"text": text}, headers=self.headers(account))
+
+    def test_each_account_answers_from_its_own_rules_only(self):
+        demo, other = self.start("DEM"), self.start("OTH")
+        self.assertEqual((demo["account_id"], other["account_id"]), ("DEM", "OTH"))
+        demo_answer = self.ask(demo["id"], "DEM").json()["messages"][-1]["text"]
+        other_answer = self.ask(other["id"], "OTH").json()["messages"][-1]["text"]
+        self.assertIn("DEM-BRD-3", demo_answer)
+        self.assertNotIn("OTH-", demo_answer)
+        self.assertIn("OTH-BRD-1", other_answer)
+        self.assertNotIn("DEM-", other_answer)  # not even a stray record inside its own folder
+
+    def test_a_conversation_is_closed_to_other_accounts(self):
+        sid = self.start("DEM")["id"]
+        self.assertEqual(self.ask(sid, "OTH").status_code, 409)
+        self.assertEqual(self.http.get(f"/api/session/{sid}", headers=self.headers("OTH")).status_code, 409)
+        no_account = {"X-Requested-With": "creative-review"}
+        self.assertEqual(self.http.post(f"/api/session/{sid}/message", json={"text": "hi"},
+                                        headers=no_account).status_code, 400)
+        upload = self.http.post(f"/api/session/{sid}/upload", files={"file": ("a.png", png())},
+                                headers=self.headers("OTH"))
+        self.assertEqual(upload.status_code, 409)
+        self.assertFalse((self.tmp / "data" / "other" / "uploads").exists())
+
+    def test_ai_prompt_carries_only_the_active_account(self):
+        other = self.start("OTH")
+        with mock.patch.object(config, "OPENROUTER_API_KEY", "test"):
+            with mock.patch.object(llm, "complete", return_value="ok") as called:
+                self.ask(other["id"], "OTH", "Tell me about the logo")
+        system, prompt = called.call_args[0][:2]
+        self.assertIn("Other Co", system)
+        self.assertIn("British English", system)
+        self.assertIn("OTH-BRD-1", prompt)
+        self.assertNotIn("DEM-", prompt)
+
+    def test_account_without_rules_cannot_review(self):
+        manage = load_script()
+        manage.main(["add", "blank", "--id", "BLK", "--name", "Blank Co"])
+        session = self.start("BLK")
+        self.assertIn("No approved brand rules", session["messages"][0]["text"])
+        upload = self.http.post(f"/api/session/{session['id']}/upload", files={"file": ("a.png", png())},
+                                headers=self.headers("BLK"))
+        self.assertEqual(upload.status_code, 409)
+        listed = {a["id"]: a for a in self.http.get("/api/info").json()["accounts"]}
+        self.assertEqual((listed["BLK"]["connected"], listed["DEM"]["connected"]), (False, True))
+        self.assertEqual((listed["BLK"]["brand"]["colours"], listed["OTH"]["brand"]["colours"]), ([], []))
+        self.assertEqual(listed["DEM"]["brand"]["colours"], ["#7A3FF2", "#10243E"])
+
+    def test_disabled_account_disappears(self):
+        sid = self.start("OTH")["id"]
+        load_script().main(["disable", "other"])
+        self.assertNotIn("OTH", [a["id"] for a in self.http.get("/api/info").json()["accounts"]])
+        self.assertEqual(self.http.post("/api/session?account=OTH", headers=HEADERS).status_code, 404)
+        self.assertEqual(self.ask(sid, "OTH").status_code, 404)
+
+    def test_theme_keeps_only_real_colours_and_font_names(self):
+        meta = self.tmp / "knowledge" / "other" / "client.yaml"
+        meta.write_text('client_id: "OTH"\nname: "Other Co"\ntheme:\n  button: "#112233"\n'
+                        '  sidebar: "red; } body {"\n  font_body: "Roboto"\n  radius: 900\n', encoding="utf-8")
+        listed = {a["id"]: a for a in self.http.get("/api/info").json()["accounts"]}
+        self.assertEqual(listed["OTH"]["theme"], {"button": "#112233", "font_body": "Roboto"})
+        self.assertEqual(listed["DEM"]["theme"], {})
+
+    def test_logo_cannot_reach_outside_its_folder(self):
+        meta = self.tmp / "knowledge" / "other" / "client.yaml"
+        (self.tmp / "knowledge" / "demo" / "secret.png").write_bytes(png())
+        meta.write_text('client_id: "OTH"\nname: "Other Co"\nlogo: "../demo/secret.png"\n', encoding="utf-8")
+        self.assertEqual(self.http.get("/api/accounts/OTH/logo").status_code, 404)
+
+
+def load_script():
+    spec = importlib.util.spec_from_file_location("manage_account", Path("scripts/manage_account.py").resolve())
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 if __name__ == "__main__":

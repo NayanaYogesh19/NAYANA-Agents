@@ -22,23 +22,33 @@ async function call(path, options = {}) {
   return data;
 }
 
-const json = (body) => ({
+/** The active account ID travels with every request; the server refuses a conversation it does not own. */
+const as = (account) => (account ? { "X-Account-Id": account } : {});
+
+const json = (account, body) => ({
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { "Content-Type": "application/json", ...as(account) },
   body: JSON.stringify(body),
 });
 
 export const api = {
   info: () => call("/api/info"),
-  login: (code) => call("/api/login", json({ code })),
-  create: (client = "") => call(`/api/session?client=${encodeURIComponent(client)}`, { method: "POST" }),
-  read: (id) => call(`/api/session/${id}`),
-  send: (id, text) => call(`/api/session/${id}/message`, json({ text })),
-  upload: (id, file) => {
+  login: (code) => call("/api/login", json("", { code })),
+  create: (account) => call(`/api/session?account=${encodeURIComponent(account)}`, { method: "POST" }),
+  read: (id, account) => call(`/api/session/${id}`, { headers: as(account) }),
+  send: (id, account, text) => call(`/api/session/${id}/message`, json(account, { text })),
+  upload: (id, account, file) => {
     const form = new FormData();
     form.append("file", file);
-    return call(`/api/session/${id}/upload`, { method: "POST", body: form });
+    return call(`/api/session/${id}/upload`, { method: "POST", body: form, headers: as(account) });
   },
-  dismiss: (id, version, number, reason) => call(`/api/session/${id}/dismiss`, json({ version, number, reason })),
-  history: (client = "") => call(`/api/history?client=${encodeURIComponent(client)}`),
+  confirm: (id, account, edits) => call(`/api/session/${id}/rules`, json(account, edits)),
+  dismiss: (id, account, version, number, reason) =>
+    call(`/api/session/${id}/dismiss`, json(account, { version, number, reason })),
+  rules: (account) => call(`/api/accounts/${encodeURIComponent(account)}/rules`),
+  examples: (account) => call(`/api/accounts/${encodeURIComponent(account)}/examples`),
+  removeExample: (account, id) =>
+    call(`/api/accounts/${encodeURIComponent(account)}/examples/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  restoreExamples: (account) => call(`/api/accounts/${encodeURIComponent(account)}/examples/restore`, { method: "POST" }),
+  history: (account) => call(`/api/history?account=${encodeURIComponent(account)}`),
 };

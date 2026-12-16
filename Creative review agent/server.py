@@ -2,7 +2,9 @@
 import argparse
 import hashlib
 import hmac
+from collections import Counter
 
+import fitz
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -10,8 +12,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agent import chat, config, intake, llm, report, store
-from agent.knowledge import list_clients
+from agent import accounts, chat, config, intake, llm, report, store
+from agent.knowledge import CATEGORIES, Knowledge
 
 WEB = config.ROOT / "web" / "dist"
 app = FastAPI(title="Creative Review Agent", docs_url=None, redoc_url=None, openapi_url=None)
@@ -50,21 +52,75 @@ class Text(BaseModel):
     text: str
 
 
+class Change(BaseModel):
+    id: str
+    text: str
+
+
+class NewRule(BaseModel):
+    title: str
+    text: str
+
+
+class Confirm(BaseModel):
+    changed: list[Change] = []
+    added: list[NewRule] = []
+
+
 class Dismiss(BaseModel):
     version: int
     number: int
     reason: str = ""
 
 
-def _session(session_id):
+def _brand(kb):
+    """What the screen shows about an account, all taken from its own records."""
+    rules = [r for r in kb.records if r.get("category") != "competitor_reference"]
+    areas, sources = Counter(kb.category(r) for r in rules), Counter(kb.label(r) for r in rules)
+    return {"colours": list(kb.brand_colours())[:12], "fonts": sorted(kb.font_families()[0]),
+            "areas": [{"name": name, "count": areas[key]} for key, name in CATEGORIES],
+            "sources": [{"name": name, "count": count} for name, count in sources.most_common()]}
+
+
+def _public(account):
+    kb = Knowledge(account["slug"])
+    return {"id": account["id"], "name": account["name"], "website": account["website"], "theme": account["theme"],
+            "connected": kb.connected, "rules": len(kb.records), "brand": _brand(kb),
+            "logo": f"/api/accounts/{account['id']}/logo" if account["logo_path"] else None}
+
+
+def _account(account_id=""):
+    """The requested account, or the first one with knowledge connected."""
+    if account_id:
+        account = accounts.get(account_id)
+        if not account:
+            raise HTTPException(404, "Unknown or disabled account.")
+        return account
+    available = accounts.list_accounts()
+    if not available:
+        raise HTTPException(503, "No client knowledge folder was found. See knowledge/README.md.")
+    return next((a for a in available if Knowledge(a["slug"]).connected), available[0])
+
+
+def _session(session_id, request, required=False):
+    """A conversation, only if the caller's active account owns it."""
     session = store.get(session_id)
     if not session:
         raise HTTPException(404, "That conversation was not found.")
+    account = accounts.by_slug(session["client"])
+    if not account or session.get("account_id", account["id"]) != account["id"]:
+        raise HTTPException(404, "That conversation's account is not available.")
+    sent = request.headers.get("x-account-id")
+    if required and not sent:
+        raise HTTPException(400, "No account was selected.")
+    if sent and sent != account["id"]:
+        raise HTTPException(409, "That conversation belongs to a different account.")
+    session["account_id"] = account["id"]  # conversations saved before accounts had IDs
     return session
 
 
-def _ready(session_id):
-    session = _session(session_id)
+def _ready(session_id, request):
+    session = _session(session_id, request, required=True)
     if session["busy"]:
         raise HTTPException(409, "I am still reviewing. One moment.")
     return session
@@ -88,35 +144,122 @@ def login(body: Login):
 @app.get("/api/info")
 def info():
     return {"ai": llm.available(), "model": config.OPENROUTER_MODEL if llm.available() else None,
-            "clients": list_clients(), "max_mb": config.MAX_UPLOAD_MB}
+            "accounts": [_public(a) for a in accounts.list_accounts()], "max_mb": config.MAX_UPLOAD_MB}
+
+
+@app.get("/api/accounts/{account_id}/logo")
+def logo(account_id: str):
+    path = _account(account_id)["logo_path"]
+    if not path:
+        raise HTTPException(404, "No logo.")
+    return FileResponse(path, media_type=accounts.LOGO_TYPES[path.suffix.lower()])
+
+
+# same sections and order as the client's knowledge repository document
+RULE_SECTIONS = [
+    ("team_rule", "Team rules for every creative"),
+    ("people", "People: confirm from LinkedIn profiles"),
+    ("official_brand_rule", "Official brand and logo rules"),
+    ("client_feedback", "Client meeting feedback"),
+    ("naming", "Approved names, taglines and calls to action"),
+    ("pending_verification", "Team requirements"),
+    ("official_website", "Official website"),
+    ("internal_discussion", "Internal team notes"),
+    ("external_advice", "Competitor, LinkedIn and accessibility references"),
+]
+
+
+@app.get("/api/accounts/{account_id}/rules")
+def rules(account_id: str):
+    kb = Knowledge(_account(account_id)["slug"])
+    sections = {key: [] for key, _ in RULE_SECTIONS}
+    for r in kb.records:
+        key = {"naming_dictionary": "naming", "people": "people"}.get(r.get("category"), r.get("authority"))
+        wording = r.get("wording", "")
+        sections.setdefault(key, []).append({
+            "id": r["id"], "title": r.get("title", ""), "profile": r.get("profile", ""), "label": kb.label(r), "severity": kb.severity(r), "source": kb.source_text(r),
+            "wording": [str(x) for x in wording] if isinstance(wording, list) else [str(wording)]})
+    names = dict(RULE_SECTIONS)
+    return [{"name": names.get(key, "Other"), "rules": found} for key, found in sections.items() if found]
+
+
+@app.get("/api/accounts/{account_id}/examples")
+def examples(account_id: str):
+    return _examples(Knowledge(_account(account_id)["slug"]))
+
+
+def _examples(kb):
+    return {"items": [{k: e[k] for k in ("id", "title", "type", "kind", "reason")} for e in kb.examples()],
+            "removed": kb.removed_examples()}
+
+
+@app.delete("/api/accounts/{account_id}/examples/{asset_id}")
+def remove_example(account_id: str, asset_id: str):
+    kb = Knowledge(_account(account_id)["slug"])
+    if not kb.remove_example(asset_id):
+        raise HTTPException(404, "No such example.")
+    return _examples(kb)
+
+
+@app.post("/api/accounts/{account_id}/examples/restore")
+def restore_examples(account_id: str):
+    kb = Knowledge(_account(account_id)["slug"])
+    kb.restore_examples()
+    return _examples(kb)
+
+
+@app.get("/api/accounts/{account_id}/examples/{asset_id}")
+def example(account_id: str, asset_id: str):
+    """A picture of one approved example of this account: the image itself, or the first page of a PDF."""
+    found = next((e for e in Knowledge(_account(account_id)["slug"]).examples() if e["id"] == asset_id), None)
+    if not found:
+        raise HTTPException(404, "No such example.")
+    if found["path"].suffix.lower() != ".pdf":
+        return FileResponse(found["path"])
+    with fitz.open(found["path"]) as doc:
+        page = doc[0]
+        zoom = 900 / max(page.rect.width, page.rect.height)
+        return Response(page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False).tobytes("png"),
+                        media_type="image/png")
 
 
 @app.post("/api/session")
-def create(client: str = ""):
-    clients = [c["slug"] for c in list_clients()]
-    if not clients:
-        raise HTTPException(503, "No client knowledge folder was found. See knowledge/README.md.")
-    if client and client not in clients:
-        raise HTTPException(404, "Unknown client workspace.")
-    return chat.start(client or clients[0])
+def create(account: str = ""):
+    return chat.start(_account(account)["slug"])
 
 
 @app.get("/api/session/{session_id}")
-def read(session_id: str):
-    return _session(session_id)
+def read(session_id: str, request: Request):
+    return _session(session_id, request)
 
 
 @app.post("/api/session/{session_id}/message")
-def message(session_id: str, body: Text):
-    session = _ready(session_id)
+def message(session_id: str, body: Text, request: Request):
+    session = _ready(session_id, request)
     chat.on_text(session, body.text)
     store.save(session)
     return session
 
 
+@app.post("/api/session/{session_id}/rules")
+def confirm(session_id: str, body: Confirm, request: Request):
+    session = _ready(session_id, request)
+    try:
+        chat.on_rules(session, {c.id: c.text for c in body.changed}, [(n.title, n.text) for n in body.added])
+    except intake.UploadError as exc:
+        raise HTTPException(409, str(exc))
+    store.save(session)
+    return session
+
+
 @app.post("/api/session/{session_id}/upload")
-def upload(session_id: str, file: UploadFile = File(...)):
-    session = _ready(session_id)
+def upload(session_id: str, request: Request, file: UploadFile = File(...)):
+    session = _ready(session_id, request)
+    kb = Knowledge(session["client"])
+    if not kb.connected:
+        raise HTTPException(409, chat.not_connected(kb.account["name"]))
+    if not session.get("rules_ok") and not session["versions"]:
+        raise HTTPException(409, "Check and save the rules before uploading a creative.")
     data = file.file.read(config.MAX_UPLOAD_MB * 1024 * 1024 + 1)
     try:
         meta = intake.accept(session["client"], file.filename or "", data)
@@ -128,8 +271,8 @@ def upload(session_id: str, file: UploadFile = File(...)):
 
 
 @app.post("/api/session/{session_id}/dismiss")
-def dismiss(session_id: str, body: Dismiss):
-    session = _ready(session_id)
+def dismiss(session_id: str, body: Dismiss, request: Request):
+    session = _ready(session_id, request)
     _version(session, body.version)
     try:
         chat.dismiss(session, body.version, body.number, body.reason)
@@ -139,8 +282,8 @@ def dismiss(session_id: str, body: Dismiss):
 
 
 @app.get("/api/session/{session_id}/page/{version}/{page}")
-def page_image(session_id: str, version: int, page: int):
-    session = _session(session_id)
+def page_image(session_id: str, version: int, page: int, request: Request):
+    session = _session(session_id, request)
     if version == 0 and session["upload"]:
         upload_id = session["upload"]["id"]  # preview before the first review
     else:
@@ -152,8 +295,8 @@ def page_image(session_id: str, version: int, page: int):
 
 
 @app.get("/api/session/{session_id}/report/{version}.{kind}")
-def download(session_id: str, version: int, kind: str):
-    session = _session(session_id)
+def download(session_id: str, version: int, kind: str, request: Request):
+    session = _session(session_id, request)
     result = _version(session, version)
     name = f"creative-review-v{version}"
     if kind == "pdf":
@@ -166,12 +309,8 @@ def download(session_id: str, version: int, kind: str):
 
 
 @app.get("/api/history")
-def history(client: str = ""):
-    clients = [c["slug"] for c in list_clients()]
-    slug = client or (clients[0] if clients else "")
-    if slug not in clients:
-        raise HTTPException(404, "Unknown client workspace.")
-    return store.history(slug)
+def history(account: str = ""):
+    return store.history(_account(account)["slug"])
 
 
 if WEB.is_dir():

@@ -1,11 +1,14 @@
 """Loads ONE client's knowledge folder and picks the rules that apply to a creative."""
 import re
+import time
 
 import yaml
 
-from . import config
+from . import accounts, config
+from .accounts import read_yaml as _read
 
 LABELS = {
+    "team_rule": "Team rule",
     "official_brand_rule": "Guideline violation",
     "client_feedback": "Client feedback",
     "official_website": "Differs from website",
@@ -13,7 +16,7 @@ LABELS = {
     "internal_discussion": "Team note",
     "external_advice": "Recommendation",
 }
-AUTHORITATIVE = ("official_brand_rule", "client_feedback")
+AUTHORITATIVE = ("team_rule", "official_brand_rule", "client_feedback")
 
 CATEGORIES = [
     ("logo", "Logo"),
@@ -34,29 +37,14 @@ _CATEGORY_BY_SUB = {
     "solution": "copy", "refates": "copy", "use_case": "copy", "industry": "copy",
     "cta": "copy", "tagline": "copy", "service_name": "copy", "menu_names": "copy",
     "accessibility": "readability",
-    "ad_specs": "platform",
+    "ad_specs": "platform", "social_size": "platform",
 }
-
-
-def _read(path):
-    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-
-
-def list_clients():
-    out = []
-    if config.KNOWLEDGE_DIR.is_dir():
-        for folder in sorted(config.KNOWLEDGE_DIR.iterdir()):
-            meta = folder / "client.yaml"
-            if meta.is_file():
-                data = _read(meta)
-                if data.get("status", "active") == "active":
-                    out.append({"slug": folder.name, "id": data.get("client_id"), "name": data.get("name", folder.name)})
-    return out
 
 
 class Knowledge:
     def __init__(self, slug):
-        if slug not in {c["slug"] for c in list_clients()}:
+        self.account = accounts.by_slug(slug)
+        if not self.account:
             raise ValueError("Unknown client workspace.")
         self.slug = slug
         self.folder = config.KNOWLEDGE_DIR / slug
@@ -66,13 +54,72 @@ class Knowledge:
             defaults = data.get("defaults", {})
             for raw in data.get("records", []):
                 rec = {**defaults, **raw}
+                if rec.get("client_id", self.account["id"]) != self.account["id"]:
+                    print(f"Record {rec.get('id')} in '{slug}' belongs to another account and was ignored.")
+                    continue
                 if rec.get("active", True):
                     self.records.append(rec)
+        self._apply_edits()
+        self._drop_removed_examples()
         self.by_id = {r["id"]: r for r in self.records}
         sources = _read(self.folder / "sources.yaml") if (self.folder / "sources.yaml").is_file() else {}
         self.sources = {s["id"]: s for s in sources.get("sources", []) if isinstance(s, dict)}
         questions = self.folder / "open-questions.yaml"
         self.questions = (_read(questions).get("questions", []) if questions.is_file() else [])
+
+    def _edits(self):
+        path = self.folder / "edits.yaml"
+        data = (_read(path) if path.is_file() else {}) or {}
+        return {"changed": data.get("changed") or {}, "added": data.get("added") or [],
+                "removed_examples": data.get("removed_examples") or []}
+
+    def _write_edits(self, edits):
+        temp = self.folder / "edits.yaml.tmp"
+        temp.write_text("# Rules changed or added, and examples removed, in the app.\n"
+                        + yaml.safe_dump(edits, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        temp.replace(self.folder / "edits.yaml")
+
+    def _apply_edits(self):
+        """Wording the team changed or added in the app, kept apart from the source records."""
+        edits = self._edits()
+        for rec in self.records:
+            if rec["id"] in edits["changed"]:
+                rec["wording"] = edits["changed"][rec["id"]]["wording"]
+        for rec in edits["added"]:
+            if rec.get("client_id") == self.account["id"]:
+                self.records.append(dict(rec))
+
+    def save_edits(self, changed, added):
+        """changed: {rule id: new text}. added: [(title, text)]. Raises ValueError if anything is not valid."""
+        edits, now = self._edits(), time.strftime("%Y-%m-%d %H:%M")
+        for rule_id, text in changed.items():
+            rec, text = self.by_id.get(rule_id), text.strip()
+            if not rec or not 0 < len(text) <= 2000:
+                raise ValueError("Each rule needs some text, up to 2000 characters.")
+            new = [line.strip() for line in text.splitlines() if line.strip()] \
+                if isinstance(rec.get("wording"), list) else text
+            if new == rec.get("wording"):
+                continue
+            history = edits["changed"].get(rule_id, {}).get("previous", [])
+            edits["changed"][rule_id] = {"wording": new, "updated": now,
+                                         "previous": history + [{"wording": rec.get("wording"), "until": now}]}
+        for title, text in added:
+            title, text = title.strip(), text.strip()
+            if not 0 < len(title) <= 120 or not 0 < len(text) <= 2000:
+                raise ValueError("A new rule needs a short title and its text.")
+            edits["added"].append({
+                "id": f"{self.account['id']}-USER-{len(edits['added']) + 1:03d}", "client_id": self.account["id"],
+                "title": title, "wording": text, "category": "team_rules", "subcategory": "layout",
+                "authority": "team_rule", "approval_status": "approved", "severity": "major",
+                "creative_types": ["all"], "platforms": ["all"],
+                "sources": [{"doc": f"Added in the app, {now}"}]})
+        self._write_edits(edits)
+
+    @property
+    def connected(self):
+        """True once the account has at least one approved rule to judge a creative against."""
+        return any(r.get("authority") in AUTHORITATIVE and r.get("approval_status") != "pending"
+                   for r in self.records)
 
     # ---- selection -------------------------------------------------------
     def rules_for(self, creative_type, platform):
@@ -157,6 +204,49 @@ class Knowledge:
     def name_rules(self):
         return [r for r in self.records if r.get("category") == "naming_dictionary" or r.get("match")]
 
+    def _drop_removed_examples(self):
+        """A rule that says to follow a particular design goes with it when that design is removed."""
+        removed = set(self._edits()["removed_examples"])
+        path = self.folder / "references.yaml"
+        if not removed or not path.is_file():
+            return
+        files = {a.get("file") for a in (_read(path) or {}).get("assets", []) if a.get("id") in removed}
+        self.records = [r for r in self.records if not files & set(r.get("reference_files") or [])]
+
+    def remove_example(self, asset_id):
+        """Takes an example out of use. The file and its entry in references.yaml stay."""
+        if asset_id not in {e["id"] for e in self.examples()}:
+            return False
+        edits = self._edits()
+        edits["removed_examples"].append(asset_id)
+        self._write_edits(edits)
+        return True
+
+    def restore_examples(self):
+        edits = self._edits()
+        edits["removed_examples"] = []
+        self._write_edits(edits)
+
+    def removed_examples(self):
+        return len(self._edits()["removed_examples"])
+
+    def examples(self):
+        """Approved and not-allowed designs, newest first. Screenshots of web pages are not designs."""
+        path = self.folder / "references.yaml"
+        assets = ((_read(path) or {}).get("assets", []) if path.is_file() else [])
+        out, removed = [], set(self._edits()["removed_examples"])
+        for a in assets:
+            file = accounts.inside(self.folder, a.get("file", ""))
+            good = a.get("approval_status") == "approved" and a.get("verdict") in (
+                "approved_example", "good_example", "theme_to_follow")
+            bad = a.get("verdict") == "bad_example"
+            if file and a.get("id") not in removed and a.get("creative_type") != "website" and (good or bad):
+                out.append({"id": a["id"], "title": a.get("title", ""), "type": a.get("creative_type", ""),
+                            "kind": "Not allowed" if bad else "Theme to follow" if a["verdict"] == "theme_to_follow"
+                            else "Approved", "reason": a.get("reason_stated", ""),
+                            "confidential": bool(a.get("confidential")), "path": file})
+        return out[::-1]
+
     def logo_images(self):
         """(rule title, path) for logo artwork cited by logo rules."""
         seen, out = set(), []
@@ -165,8 +255,8 @@ class Knowledge:
                 continue
             for s in r.get("sources", []):
                 for name in (s.get("files", []) if isinstance(s, dict) else []):
-                    path = self.folder / "sources" / "logos" / name
-                    if name not in seen and path.is_file():
+                    path = accounts.inside(self.folder, f"sources/logos/{name}")
+                    if name not in seen and path:
                         seen.add(name)
                         out.append((r["title"], path))
         return out

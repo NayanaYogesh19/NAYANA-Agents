@@ -23,6 +23,22 @@ knowledge/
       website.yaml        official website
 ```
 
+## Account settings (`client.yaml`)
+
+| Field | Purpose |
+|---|---|
+| `client_id` | Permanent account ID. Unique. Records with another account's `client_id` are ignored |
+| `name` | Shown in the account list |
+| `status` | `active`, or anything else to hide and block the account |
+| `website` | For reference |
+| `logo` | PNG, JPG or WEBP inside this folder |
+| `theme` | Optional screen colours (`#RRGGBB`), fonts and corner `radius`, taken from the client’s brand rules or website. Keys: see `THEME_COLOURS` in `agent/accounts.py` |
+| `logo_backdrop` | Optional colour placed behind white logo artwork for the AI review |
+| `instructions` | Optional extra guidance for the AI. Text or a list. Never overrides the rules |
+
+An account is **connected** once it has at least one approved `official_brand_rule` or `client_feedback` record.
+Use `python scripts/manage_account.py` to add or change accounts.
+
 ## Records
 
 IDs are `<CLIENT>-<TYPE>-<number>`. Never reuse or renumber an ID.
@@ -73,3 +89,16 @@ An approved client preference is recorded as `client_feedback` with `approval_st
 
 Client folders can hold confidential material. `clients/` is excluded from git; keep it that way in any
 public repository.
+
+## Rules edited in the app
+
+Before each new creative the app shows the rules and lets the team edit or add to them. Changes are saved in
+`clients/<slug>/edits.yaml`, which overrides the records without rewriting them and keeps the earlier wording.
+A record with `check: gradient`, `borders` or `size` is also measured from the file, using what its wording says.
+
+## People
+
+`records/people.yaml` lists people who may be named or shown in creatives, with their LinkedIn profile. A record with
+`check: person` is never passed automatically: the app cannot read a profile or recognise a face, so a creative that
+names or shows a person always asks for a person to compare the name, job title and photo with the profile. People
+named on a creative who are not listed are reported too. Profile links and names are never sent to the AI model.

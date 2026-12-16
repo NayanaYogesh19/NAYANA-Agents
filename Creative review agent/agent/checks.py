@@ -5,8 +5,12 @@ from collections import Counter
 import fitz
 from PIL import Image
 
+from . import accounts, logo, typography
+
 _SYMBOL_FONTS = ("symbol", "wingding", "dingbat", "emoji", "webding", "cambriamath")
 _ORDER = ["suggestion", "minor", "major", "critical"]
+
+
 
 
 def finding(kb, rec, title, detail, fix, *, kind="violation", severity=None, category=None,
@@ -104,7 +108,7 @@ def check_names(kb, text, page=1, engine="measured"):
                 kb, rec, f"{what}: “{literal}”",
                 f"The creative says “{literal}”{where}. The approved form is “{canon}”.",
                 f"Change it to “{canon}”.", kind=kind, category="copy", page=page, engine=engine,
-                severity=None if kind == "violation" else "minor"))
+                severity="minor" if what.startswith(("Capital letters differ", "Wording differs")) else None))
     return out
 
 
@@ -121,11 +125,11 @@ def _judge(literal, canon, match, dist):
         odd_capitals = any(ch.isupper() for w in literal.split() for ch in w[1:]) and literal != literal.upper()
         if match == "exact_name" and odd_capitals:
             return "violation", "Wrong capital letters"
-        return "check", "Check the capital letters"
+        return "violation", "Capital letters differ from the approved form"
     if match == "term":
         return None
     if match == "industry_name" or re.sub(r"\band\b", "&", literal.lower()) == canon.lower():
-        return "check", "Check the wording"
+        return "violation", "Wording differs from the approved form"
     return "violation", "Wrong spacing or punctuation"
 
 
@@ -188,9 +192,9 @@ def check_colour(kb, swatches):
     rec = kb.by_id[next(iter(brand.values()))]
     return [finding(kb, rec, "Brand colours hardly appear",
                     f"Only about {in_brand:.0%} of the surface is close to a brand colour. "
-                    "Photographs can cause this, so please look.",
+                    "The approved colours are missing as backgrounds, headings or accents.",
                     "Use the brand colours for backgrounds, headings or accents.",
-                    kind="check", category="colour")]
+                    kind="violation", severity="minor", category="colour")]
 
 
 # ---- fonts and contrast ------------------------------------------------------
@@ -281,6 +285,280 @@ def check_pdf(kb, pdf_path, image_paths):
 
 
 # ---- size and format ---------------------------------------------------------
+def _size_text(sizes):
+    return ", ".join(f"{a} × {b}" for a, b in sizes)
+
+
+def _wrong_size(text, meta, folder):
+    """Why the file is not one of the sizes written in the rule, or None."""
+    pixels = [(int(a), int(b)) for a, b in re.findall(r"(\d{3,4})\s*[x×]\s*(\d{3,4})(?!\s*mm)", text)]
+    paper = [(int(a), int(b)) for a, b in re.findall(r"(\d{2,4})\s*[x×]\s*(\d{2,4})\s*mm", text)]
+    w, h = meta["width"], meta["height"]
+    if meta["ext"] == "pptx":
+        return None
+    if meta["ext"] == "pdf":
+        if not paper:
+            return None
+        with fitz.open(folder / "original.pdf") as doc:
+            got = sorted(side * 25.4 / 72 for side in (doc[0].rect.width, doc[0].rect.height))
+        if any(all(-2 <= g - want <= 8 for g, want in zip(got, sorted(size))) for size in paper):
+            return None  # up to 8 mm over is bleed
+        return f"The page is {got[0]:.0f} × {got[1]:.0f} mm. Allowed: {_size_text(paper)} mm."
+    if pixels:
+        return None if (w, h) in pixels else f"The file is {w} × {h} px. Allowed: {_size_text(pixels)} px."
+    for a, b in paper:  # an image for print: right shape at 300 dpi
+        short, long = sorted((a, b))
+        got = sorted((w, h))
+        if abs(got[0] / got[1] - short / long) < 0.01 and got[0] >= round(short / 25.4 * 300) - 5:
+            return None
+    return f"The file is {w} × {h} px, which is not {_size_text(paper)} mm at 300 dpi." if paper else None
+
+
+def _off_gradient(path, colours):
+    """(share of the outer background on the gradient, share of the page at its light end, at its deep end)."""
+    img = Image.open(path).convert("RGB")
+    img.thumbnail((200, 200))
+    w, h = img.size
+
+    def steps(start, end):
+        return [_lab(tuple(round(a + (b - a) * i / 40) for a, b in zip(start, end))) for i in range(41)]
+
+    wanted = [p for start, end in zip(colours, colours[1:]) for p in steps(start, end)] or [_lab(colours[0])]
+    ramp = steps((255, 255, 255), colours[0]) + wanted
+    quarter = max(1, len(wanted) // 4)
+    seen = {}
+
+    def distance(rgb, points):
+        lab = _lab(rgb)
+        return min(sum((a - b) ** 2 for a, b in zip(lab, p)) for p in points)
+
+    edge = max(2, w // 25)
+    # top, left and upper right: where the background shows even with a person or artwork on the page
+    outer = [img.getpixel((x, y)) for y in range(h) for x in range(w)
+             if y < edge or (x < edge and y < h * .85) or (x >= w - edge and y < h * .55)]
+    for rgb in set(outer):
+        seen[rgb] = distance(rgb, ramp) <= 81
+    on = sum(seen[rgb] for rgb in outer) / len(outer)
+
+    counts = img.getcolors(w * h)
+    total = w * h
+    # a gradient shows both of its ends; one flat or washed-out colour does not
+    light, deep = (sum(n for n, rgb in counts if distance(rgb, part) <= 49) / total
+                   for part in (wanted[:quarter], wanted[-quarter:]))
+    return on, light, deep
+
+
+def _dark_bars(path):
+    """Sides of the page covered by a solid dark band."""
+    img = Image.open(path).convert("L")
+    img.thumbnail((400, 400))
+    w, h = img.size
+    found = []
+    for side, turn in (("left", None), ("right", Image.Transpose.FLIP_LEFT_RIGHT),
+                       ("top", Image.Transpose.TRANSPOSE), ("bottom", Image.Transpose.TRANSVERSE)):
+        view = img if turn is None else img.transpose(turn)
+        vw, vh = view.size
+        depth = 0
+        while depth < vw and sum(view.getpixel((depth, y)) < 70 for y in range(vh)) >= vh * .9:
+            depth += 1
+        if depth >= max(3, vw * .01):
+            found.append((side, depth / vw))
+    return found
+
+
+def check_measured(kb, rules, meta, image_paths, folder):
+    """Rules that say how to measure them: exact size, background gradient and dark borders."""
+    out = []
+    for rec in rules:
+        kind, text = rec.get("check"), kb.wording(rec)
+        if kind == "size":
+            problem = _wrong_size(text, meta, folder)
+            if problem:
+                out.append(finding(kb, rec, f"Wrong size for {rec['title'].replace(' sizes', '')}", problem,
+                                   "Export at one of the allowed sizes.", kind="violation", category="platform"))
+        elif kind == "gradient":
+            colours = [_rgb(c) for c in re.findall(r"#[0-9A-Fa-f]{6}", text)]
+            for page, path in enumerate(image_paths, 1):
+                if not colours:
+                    break
+                on, light, deep = _off_gradient(path, colours)
+                names = re.findall(r"#[0-9A-Fa-f]{6}", text)
+                gradient = len(colours) > 1
+                if on < .9 or (gradient and (light < .1 or deep < .08)):
+                    what = (f"Only {on:.0%} of the outer background follows the gradient." if on < .9
+                            else f"The background never clearly reaches {names[-1]} (only {deep:.0%} of the page), "
+                                 "so it looks like one flat colour." if deep < .08
+                            else f"The light end {names[0]} is missing.")
+                    out.append(finding(kb, rec, "Background is not the required gradient", what,
+                                       "Use the gradient " + " to ".join(re.findall(r"#[0-9A-Fa-f]{6}", text)) + ".",
+                                       kind="violation", category="colour", page=page))
+        elif kind == "borders":
+            for page, path in enumerate(image_paths, 1):
+                bars = _dark_bars(path)
+                if bars:
+                    where = ", ".join(f"{side} ({share:.0%})" for side, share in bars)
+                    out.append(finding(kb, rec, "Extra dark bars around the design",
+                                       f"A solid dark band runs down the {where}.",
+                                       "Remove the dark bands so the background reaches the edges.",
+                                       kind="violation", category="layout", page=page))
+    return out
+
+
+_TYPE_CATEGORY = {"min_size": "readability", "contrast": "readability", "hierarchy": "typography",
+                  "margin": "layout", "density": "layout", "alignment": "layout"}
+
+
+def check_typography(kb, rules, image_paths):
+    """Measures the lettering on each page against the typography rules. Returns (findings, pages with text found)."""
+    out, with_text = [], 0
+    recs = [r for r in rules if r.get("check") == "typography"]
+    if not recs:
+        return out, 0
+    for page, path in enumerate(image_paths, 1):
+        size, lines = typography.measure(path)
+        if not lines:
+            continue
+        with_text += 1
+        for rec in recs:
+            for title, detail, fix, box, certain in typography.judge(rec.get("metric"), size, lines, rec.get("params") or {}):
+                if not certain:
+                    continue  # lettering over a photo cannot be measured reliably, so no verdict is made
+                out.append(finding(kb, rec, title, detail, fix, kind="violation",
+                                   category=_TYPE_CATEGORY.get(rec.get("metric"), "typography"), box=box, page=page))
+    return out, with_text
+
+
+def check_logo(kb, rules, image_paths):
+    """Is the logo there, is it the dark or light one the background calls for, and is its lettering the right colour?
+
+    Returns (findings, rule ids it has settled)."""
+    out, settled = [], set()
+    measured = False
+    for rec in rules:
+        art = rec.get("check") == "logo" and accounts.inside(kb.folder, rec.get("artwork", ""))
+        if not art:
+            continue
+        right, measured = 0, bool(image_paths)
+        for page, path in enumerate(image_paths, 1):
+            found = logo.find(path, art)
+            dark_ink = (rec.get("wordmark_dark") or "#002868", "dark")
+            light_ink = (rec.get("wordmark_light") or "#FFFFFF", "light (white)")
+            if not found or found["score"] < .70:
+                out.append(finding(kb, rec, "I could not find the approved logo",
+                                   "The approved logo artwork does not appear on this page: it is missing, redrawn or typed as text.",
+                                   "Place the approved logo file on the page.", kind="violation", category="logo",
+                                   page=page))
+                continue
+            need = dark_ink if found["background"] >= 128 else light_ink
+            if found["dark"] != (need is dark_ink):
+                out.append(finding(kb, rec, f"Wrong logo for this background: use the {need[1]} logo",
+                                   f"The background behind the logo is {'light' if need is dark_ink else 'dark'}.",
+                                   f"Use the {need[1]} logo.", kind="violation", category="logo", page=page))
+            elif found["wordmark"] and _delta(found["wordmark"], _rgb(need[0])) > 22:
+                got = "#%02X%02X%02X" % tuple(round(v) for v in found["wordmark"])
+                out.append(finding(kb, rec, "The logo lettering is not the approved colour",
+                                   f"The lettering measures {got}; the approved {need[1]} logo uses {need[0]}.",
+                                   "Use the approved logo file without recolouring it.", kind="violation",
+                                   category="logo", page=page))
+            elif found["width"] < .15:
+                out.append(finding(kb, rec, "The logo is small",
+                                   f"It takes {found['width']:.0%} of the page width.",
+                                   "Make the logo more prominent.", kind="violation", severity="minor", category="logo", page=page))
+            else:
+                right += 1
+        if image_paths and right == len(image_paths):
+            settled |= {rec["id"], *rec.get("settles", [])}
+    if measured:
+        settled.add("*logo")  # the measurement decides the logo; the AI's opinion is not added to it
+    return out, settled
+
+
+def _delta(rgb_a, rgb_b):
+    return sum((a - b) ** 2 for a, b in zip(_lab(tuple(rgb_a)), _lab(tuple(rgb_b)))) ** .5
+
+
+def check_people(kb, texts, seen):
+    """Names printed on the creative and people the AI saw, compared with the people in the knowledge.
+
+    A name is confirmed when it matches the name read from the person's profile. A job title is confirmed only against
+    a job_title a person has entered in the knowledge. A photo is never confirmed, because nothing here recognises faces.
+
+    texts: {page: text}. seen: [{"name", "title", "photo"}] as reported by the AI, or None."""
+    rules = [r for r in kb.records if r.get("check") == "person"]
+    general = next((r for r in rules if not r.get("names")), None)
+    people = [r for r in rules if r.get("names")]
+    out, matched = [], {}
+    for page, text in texts.items():
+        words = _words(text or "")
+        for rec in people:
+            for name in rec["names"]:
+                n, key = len(name.split()), _key(name)
+                for start in range(len(words) - n + 1):
+                    literal = " ".join(words[start:start + n]).rstrip(".,")
+                    close = _distance(_key(literal), key)
+                    if close > 2 or (len(name.split()) < 2 and close):
+                        continue
+                    if rec["id"] in matched:
+                        break
+                    matched[rec["id"]] = literal
+                    proper = rec.get("confirmed_name")
+                    if proper and _key(literal) == _key(proper):
+                        break  # the printed name is the name on the profile
+                    if proper:
+                        out.append(finding(
+                            kb, rec, f"Name differs from the profile: “{literal}”",
+                            f"The creative says “{literal}”. The profile shows “{proper}”.",
+                            f"Write the name as “{proper}”.", kind="violation", category="copy", page=page))
+                    else:
+                        out.append(finding(
+                            kb, rec, f"Name not confirmed: {rec['title']}'s profile has not been read",
+                            f"The creative says “{literal}”. {rec.get('status', 'The profile has not been read')}.",
+                            f"Add {rec['title']}'s confirmed name from {rec.get('profile')} to the knowledge.",
+                            kind="violation", severity="major", category="copy", page=page))
+                    break
+    known = {_key(n) for r in people for n in r["names"]}
+    by_name = {_key(n): r for r in people for n in r["names"]}
+    for person in seen or []:
+        name, title = (person.get("name") or "").strip(), (person.get("title") or "").strip()
+        rec = by_name.get(_key(name)) or next((r for k, r in by_name.items() if name and _distance(_key(name), k) <= 2), None)
+        if name and rec is None:
+            out.append(finding(kb, general, f"{name} is not in the knowledge profiles",
+                               "This person is named on the creative but has no LinkedIn profile in the knowledge, "
+                               "so the name and job title cannot be confirmed.",
+                               "Add their LinkedIn profile to the knowledge, then review again.", kind="violation",
+                               severity="major", category="copy"))
+        if rec and title:
+            known_title = (rec.get("job_title") or "").strip()
+            accepted = [_key(t) for t in [known_title, *(rec.get("title_aliases") or [])] if t]
+            printed = _key(title)
+            # a printed title may add the company after the job title ("..., CompanyName")
+            fits = any(printed == a or printed.startswith(a) or printed.endswith(a) for a in accepted)
+            if known_title and not fits:
+                out.append(finding(kb, rec, f"Job title differs from the profile: “{title}”",
+                                   f"The creative says “{title}”. The profile title in the knowledge is “{known_title}”.",
+                                   f"Use “{known_title}”.", kind="violation", category="copy"))
+            elif not known_title:
+                out.append(finding(kb, rec, f"Job title not confirmed: “{title}”",
+                                   f"{rec['title']}'s public profile shows no job title, so “{title}” cannot be confirmed "
+                                   "by the app.",
+                                   f"Add the title from {rec.get('profile')} to the knowledge.",
+                                   kind="violation", severity="minor", category="copy"))
+        if person.get("photo"):
+            if name and rec:
+                out.append(finding(kb, rec, f"Photo not confirmed: labelled {rec['title']}",
+                                   "The app cannot recognise faces, so it cannot confirm that the photo shows "
+                                   f"{rec['title']}. The creative labels it with their name.",
+                                   "Compare the photo with their profile picture.", kind="violation",
+                                   severity="suggestion", category="imagery"))
+            else:
+                out.append(finding(kb, general, "A person is shown and nothing says who",
+                                   "A photo of a person appears with no name I can match to the knowledge. I cannot "
+                                   "recognise people.",
+                                   "Name the person and compare the photo with their profile picture.", kind="violation",
+                                   severity="major", category="imagery"))
+    return out
+
+
 def check_platform(kb, meta, creative_type, platform):
     out = []
     if meta["ext"] in ("pdf", "pptx"):
