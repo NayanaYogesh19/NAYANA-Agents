@@ -23,9 +23,9 @@ def _window_sums(total, h, w):
 
 
 class _Page:
-    def __init__(self, path):
+    def __init__(self, path, page_width=PAGE_WIDTH):
         colour = Image.open(path).convert("RGB")
-        colour = colour.resize((PAGE_WIDTH, max(1, round(colour.height * PAGE_WIDTH / colour.width))), Image.LANCZOS)
+        colour = colour.resize((page_width, max(1, round(colour.height * page_width / colour.width))), Image.LANCZOS)
         self.rgb = np.asarray(colour, dtype=np.float64)
         self.pixels = np.asarray(colour.convert("L"), dtype=np.float64)
         self.spectrum = np.fft.rfft2(self.pixels, self.pixels.shape)  # positions that fit never wrap around

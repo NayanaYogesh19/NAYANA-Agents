@@ -71,13 +71,24 @@ class Knowledge:
         path = self.folder / "edits.yaml"
         data = (_read(path) if path.is_file() else {}) or {}
         return {"changed": data.get("changed") or {}, "added": data.get("added") or [],
-                "removed_examples": data.get("removed_examples") or []}
+                "removed_examples": data.get("removed_examples") or [],
+                "accepted_words": data.get("accepted_words") or []}
 
     def _write_edits(self, edits):
         temp = self.folder / "edits.yaml.tmp"
         temp.write_text("# Rules changed or added, and examples removed, in the app.\n"
                         + yaml.safe_dump(edits, allow_unicode=True, sort_keys=False), encoding="utf-8")
         temp.replace(self.folder / "edits.yaml")
+
+    def accepted_words(self):
+        """Words the team has been asked about and said to keep."""
+        return self._edits()["accepted_words"]
+
+    def accept_word(self, word):
+        edits = self._edits()
+        if word not in edits["accepted_words"]:
+            edits["accepted_words"].append(word)
+            self._write_edits(edits)
 
     def _apply_edits(self):
         """Wording the team changed or added in the app, kept apart from the source records."""
@@ -139,6 +150,30 @@ class Knowledge:
         return picked
 
     # ---- describing a rule ----------------------------------------------
+    def person_photo(self, person_id):
+        """The profile photo kept for one listed person of this account, or None."""
+        rec = self.by_id.get(person_id)
+        if not rec or rec.get("check") != "person":
+            return None
+        path = self.folder / "people-photos" / f"{rec['id']}.jpg"
+        return path if path.is_file() else None
+
+    def feedback_for(self, finding):
+        """The client's own feedback behind a finding, so the designer sees it was the client who asked."""
+        rec = self.by_id.get(finding["rule_id"])
+        if not rec:
+            return []
+        if rec.get("authority") == "client_feedback":
+            ids = [rec["id"]]
+        else:
+            path = self.folder / "feedback-links.yaml"
+            ids = ((_read(path) or {}) if path.is_file() else {}).get(rec["id"], [])
+        # "the logo must be prominent" says nothing about which logo version or colour to use
+        if finding["category"] == "logo" and re.match(r"(Wrong logo|The logo lettering)", finding["title"]):
+            ids = []
+        return [{"title": r.get("title"), "wording": self.wording(r)} for r in map(self.by_id.get, ids)
+                if r and r.get("authority") == "client_feedback"]
+
     def category(self, rec):
         return _CATEGORY_BY_SUB.get(rec.get("subcategory"), "layout")
 

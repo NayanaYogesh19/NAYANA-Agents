@@ -477,8 +477,10 @@ def _delta(rgb_a, rgb_b):
     return sum((a - b) ** 2 for a, b in zip(_lab(tuple(rgb_a)), _lab(tuple(rgb_b)))) ** .5
 
 
-def check_people(kb, texts, seen):
+def check_people(kb, texts, seen, posted_as=None, approved=None):
     """Names printed on the creative and people the AI saw, compared with the people in the knowledge.
+
+    approved: ids of the people whose approved photo was found on the creative, or None when it was not looked for.
 
     A name is confirmed when it matches the name read from the person's profile. A job title is confirmed only against
     a job_title a person has entered in the knowledge. A photo is never confirmed, because nothing here recognises faces.
@@ -518,6 +520,8 @@ def check_people(kb, texts, seen):
                     break
     known = {_key(n) for r in people for n in r["names"]}
     by_name = {_key(n): r for r in people for n in r["names"]}
+    everything = _key(" ".join(texts.values()))
+    titled = set()  # people whose job title was checked from what the AI read
     for person in seen or []:
         name, title = (person.get("name") or "").strip(), (person.get("title") or "").strip()
         rec = by_name.get(_key(name)) or next((r for k, r in by_name.items() if name and _distance(_key(name), k) <= 2), None)
@@ -528,6 +532,7 @@ def check_people(kb, texts, seen):
                                "Add their LinkedIn profile to the knowledge, then review again.", kind="violation",
                                severity="major", category="copy"))
         if rec and title:
+            titled.add(rec["id"])
             known_title = (rec.get("job_title") or "").strip()
             accepted = [_key(t) for t in [known_title, *(rec.get("title_aliases") or [])] if t]
             printed = _key(title)
@@ -544,19 +549,63 @@ def check_people(kb, texts, seen):
                                    f"Add the title from {rec.get('profile')} to the knowledge.",
                                    kind="violation", severity="minor", category="copy"))
         if person.get("photo"):
-            if name and rec:
-                out.append(finding(kb, rec, f"Photo not confirmed: labelled {rec['title']}",
-                                   "The app cannot recognise faces, so it cannot confirm that the photo shows "
-                                   f"{rec['title']}. The creative labels it with their name.",
-                                   "Compare the photo with their profile picture.", kind="violation",
-                                   severity="suggestion", category="imagery"))
-            else:
+            if name and rec and approved is not None and rec["id"] in approved:
+                continue  # the approved picture of this person is the one used
+            if name and rec and approved is not None and kb.person_photo(rec["id"]):
+                out.append(finding(kb, rec, f"Photo is not the approved photo of {rec['title']}",
+                                   f"The creative shows a picture labelled {rec['title']}, but the approved photo on file "
+                                   "was not found on it. It is a different or heavily edited picture.",
+                                   "Use the approved photo shown below.", kind="violation", severity="major",
+                                   category="imagery"))
+                out[-1]["photo_of"] = rec["id"]
+            elif name and rec:
+                out.append(finding(kb, rec, f"Photo not confirmed: compare with {rec['title']}'s LinkedIn profile",
+                                   f"A photo is shown as {rec['title']}, and there is no approved photo to compare it with.",
+                                   f"Add their approved photo, or compare by eye with {rec.get('profile')}.",
+                                   kind="check", severity="major", category="imagery"))
+            elif not approved:
                 out.append(finding(kb, general, "A person is shown and nothing says who",
-                                   "A photo of a person appears with no name I can match to the knowledge. I cannot "
-                                   "recognise people.",
-                                   "Name the person and compare the photo with their profile picture.", kind="violation",
-                                   severity="major", category="imagery"))
+                                   "A photo of a person appears with no name I can match to the knowledge.",
+                                   "Add the name and job title, and use their approved photo.",
+                                   kind="violation", severity="major", category="imagery"))
+    # an approved photo on the page must come with that person's name
+    named = set(matched) | {r["id"] for r in (by_name.get(_key((p.get("name") or "").strip())) for p in seen or []) if r}
+    for rec in people:
+        if rec["id"] in (approved or ()) and rec["id"] not in named:
+            out.append(finding(kb, rec, f"{rec['title']}'s photo is used without their name",
+                               f"The picture is the approved photo of {rec['title']}, but their name is not on the creative.",
+                               f"Add “{rec.get('confirmed_name') or rec['title']}” and the job title, or use the right photo.",
+                               kind="violation", category="imagery"))
+            out[-1]["photo_of"] = rec["id"]
+    # every listed person who appears needs their designation printed with the name
+    by_id = {r["id"]: r for r in people}
+    for rid in matched:
+        rec = by_id[rid]
+        accepted = [_key(t) for t in [rec.get("job_title"), *(rec.get("title_aliases") or [])] if t]
+        if accepted and rid not in titled and not any(t in everything for t in accepted):
+            out.append(finding(kb, rec, f"Designation missing or wrong for {rec['title']}",
+                               f"{rec['title']} is named, but the job title on their LinkedIn profile does not appear.",
+                               f"Add “{rec['job_title']}” with the name.", kind="violation", category="copy"))
+    if posted_as == "person" and not matched and not any(p.get("name") for p in seen or []):
+        out.append(finding(kb, general, "Personal profile post with no name on it",
+                           "This is a personal profile post, but no name and designation could be read.",
+                           "Add the person's name and designation as on their LinkedIn profile.",
+                           kind="violation", category="copy"))
     return out
+
+
+def check_website(kb, rec, in_corner, lines):
+    """The website address must be on the creative, in the bottom left.
+
+    in_corner: it was read in the bottom-left piece of the page. lines: all the text read on the page."""
+    url = str(rec.get("url", "")).lower()
+    if not url or in_corner:
+        return []
+    if url not in " ".join(lines).lower().replace(" ", ""):
+        return [finding(kb, rec, f"Website is missing: {url}", f"“{url}” does not appear on the creative.",
+                        f"Add {url} at the bottom left.", category="layout", engine="ai")]
+    return [finding(kb, rec, "Website is not at the bottom left", f"{url} is on the creative, but not in the bottom-left corner.",
+                    f"Move {url} to the bottom left.", category="layout", engine="ai")]
 
 
 def check_platform(kb, meta, creative_type, platform):

@@ -36,9 +36,9 @@ export default function Home({ accounts, account, onSelect, onStart }) {
               <i className="mockup-image" /><i className="mockup-line" /><i className="mockup-cta" />
               <i className="mockup-scan" />
             </div>
-            <span className="tag one"><Icon name="check" size={13} /> Logo</span>
-            <span className="tag two"><Icon name="check" size={13} /> Colour</span>
-            <span className="tag three"><Icon name="check" size={13} /> Typography</span>
+            <span className="art-tag one"><Icon name="check" size={13} /> Logo</span>
+            <span className="art-tag two"><Icon name="check" size={13} /> Colour</span>
+            <span className="art-tag three"><Icon name="check" size={13} /> Typography</span>
           </div>
         </div>
 

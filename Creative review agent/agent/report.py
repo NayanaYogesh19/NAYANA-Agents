@@ -53,7 +53,7 @@ def _body(slug, result, image_src):
            f"<h2 class='v {e(result['verdict']['key'])}'>{e(result['verdict']['label'])}</h2>"]
     if result["summary"]:
         out.append(f"<p>{e(result['summary'])}</p>")
-    names = {"fix": "Fix", "look": "Look", "pass": "Pass", "skipped": "Not checked", "part": "Part checked"}
+    names = {"fix": "Fix", "look": "Look", "pass": "Pass", "skipped": "Not checked", "part": "Part checked", "none": "No image"}
     out.append("<h3>Scorecard</h3><table><tr><th>Area</th><th>Result</th><th>Points</th></tr>" + "".join(
         f"<tr><td>{e(c['name'])}</td><td>{names[c['state']]}</td><td>{c['count']}</td></tr>"
         for c in result["scorecard"]) + "</table>")
@@ -65,7 +65,9 @@ def _body(slug, result, image_src):
         out.append("<p>No points found in the areas that were checked.</p>")
     for f in live:
         out.append(f"<h4><span style='color:{COLOURS[f['severity']]}'>{f['n']}. {e(f['severity'].title())}</span> · "
-                   f"{e(f['title'])}</h4><p>{e(f['detail'])}<br><b>Fix:</b> {e(f['fix'])}<br>"
+                   f"{e(f['title'])}</h4><p>"
+                   + "".join(f"<b>Client feedback:</b> {e(s['wording'])}<br>" for s in f.get("feedback", []))
+                   + f"{e(f['detail'])}<br><b>Fix:</b> {e(f['fix'])}<br>"
                    f"<small>{e(f['label'])}{' · check by a person' if f['kind'] == 'check' else ''}"
                    + (f" · {e(f['rule_id'])} · {e(f['source'])}" if f["rule_id"] else "") + "</small></p>")
         for q in f["questions"]:

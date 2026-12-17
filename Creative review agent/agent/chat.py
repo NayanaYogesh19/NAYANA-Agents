@@ -16,6 +16,7 @@ _PLATFORM_WORDS = [
     ("linkedin", r"linked ?in"), ("instagram", r"insta(gram)?"), ("facebook", r"face ?book|\bfb\b"), ("youtube", r"you ?tube|thumbnail"), ("website", r"web ?site|web ?page|\bweb\b"),
     ("print", r"print"), ("event", r"event|booth|conference|expo"), ("other", r"\bother\b"),
 ]
+_POSTERS = ("Personal profile post", "Company page post")
 _PRINT_TYPES = {"brochure", "flyer", "pocketbook", "tent_card", "standee", "wall_design"}
 START_CHIPS = ["What do you check?", "Show the logo rules", "Which colours are allowed?"]
 AFTER_CHIPS = ["What should I fix first?", "Show colour check", "Upload a corrected version", "New creative"]
@@ -93,7 +94,7 @@ def on_upload(session, meta):
         say(session, f"Got the new version ({size}). I’ll check it the same way and compare it with the last one.")
         return _run(session)
     guess = _guess(meta)
-    session["context"] = {k: previous[k] for k in ("type", "platform", "copy") if k in previous}
+    session["context"] = {k: previous[k] for k in ("type", "platform", "posted_as", "copy") if k in previous}
     session["context"]["guess"] = guess
     session["stage"] = "await_type"
     if session["context"].get("type"):
@@ -119,6 +120,9 @@ def _ask_next(session):
             return _ask_next(session)
         session["stage"] = "await_platform"
         say(session, "Where will it be used?", list(review.PLATFORMS.values()))
+    elif ctx["platform"] == "linkedin" and "posted_as" not in ctx:
+        session["stage"] = "await_poster"
+        say(session, "Is this a post from a person’s LinkedIn profile, or from the company page?", list(_POSTERS))
     elif "copy" not in ctx:
         session["stage"] = "await_copy"
         say(session, "Last thing: paste the caption or any text you want me to proof-read, or skip.", ["Skip"])
@@ -170,7 +174,8 @@ def _announce(session, result):
 
 
 def _describe(f):
-    text = (f"**{f['n']}. {f['title']}**\n{f['detail']}\n\n**Fix:** {f['fix']}\n\n"
+    said = "".join(f"**Client feedback:** {s['wording']}\n" for s in f.get("feedback", []))
+    text = (f"**{f['n']}. {f['title']}**\n{said}{f['detail']}\n\n**Fix:** {f['fix']}\n\n"
             f"{f['label']}{' · needs a person to check' if f['kind'] == 'check' else ''} · {f['severity']}")
     if f["rule_id"]:
         text += f"\nRule {f['rule_id']}: {f['rule_wording']}\nSource: {f['source']}"
@@ -238,6 +243,12 @@ def on_text(session, text):
         if chosen:
             ctx["platform"] = chosen
             return _ask_next(session)
+    elif stage == "await_poster":
+        chosen = "company" if re.search(r"company|corporate|page", low) else \
+            "person" if re.search(r"person|profile|founder|individual", low) else None
+        if chosen:
+            ctx["posted_as"] = chosen
+            return _ask_next(session)
     elif stage == "await_copy" and re.match(r"(what|which|how|why|can|does|is)\b.*\?$", low, re.S):
         say(session, _rule_answer(kb, text))
         return _ask_next(session)
@@ -266,7 +277,7 @@ def on_text(session, text):
         if "report" in low or "download" in low:
             return say(session, "Your report is ready.", report=len(session["versions"]))
 
-    if stage in ("await_type", "await_platform") and not re.search(r"\?|rule|what|how|why|which", low):
+    if stage in ("await_type", "await_platform", "await_poster") and not re.search(r"\?|rule|what|how|why|which", low):
         say(session, "I didn’t catch that. Please pick one below.")
         return _ask_next(session)
 
@@ -276,6 +287,87 @@ def on_text(session, text):
         except llm.LLMError:
             pass
     return say(session, _rule_answer(kb, text), AFTER_CHIPS[:1] if latest else START_CHIPS)
+
+
+def answer(session, version, number, keep, change=""):
+    """The team's answer to "is this word necessary?"."""
+    result = session["versions"][version - 1]
+    point = next((f for f in result["findings"] if f["n"] == number and f.get("ask")), None)
+    if not point:
+        raise intake.UploadError("There is no question with that number.")
+    word = point.pop("ask")["word"]
+    change = change.strip()[:200]
+    if change and change != word:
+        point.update(kind="violation", title=f"Change “{word}” to “{change}”", fix=f"Replace “{word}” with “{change}”.")
+        said = f"“{word}” should become “{change}”. It is added to the fixes."
+    elif keep:
+        point["dismissed"] = "Confirmed as needed"
+        Knowledge(session["client"]).accept_word(word)
+        said = f"Keeping “{word}”. I won't ask about it again."
+    else:
+        point.update(kind="violation", title=f"Remove “{word}”", fix="Remove it, or replace it with the right wording.")
+        said = f"“{word}” is added to the fixes."
+    review.refresh(result)
+    say(session, f"{said} The verdict is now **{result['verdict']['label']}**.")
+    store.save(session)
+    store.mirror_review(session, version)
+
+
+def confirm_wording(session, version, changes):
+    """The team has read the lines on the creative. changes: {line number: new wording, or "" to remove it}."""
+    result = session["versions"][version - 1]
+    lines = result.get("wording") or []
+    if any(not 0 <= i < len(lines) for i in changes):
+        raise intake.UploadError("That line does not exist.")
+    made = 0
+    for i, text in sorted(changes.items()):
+        old, new = lines[i], text.strip()[:200]
+        if new == old:
+            continue
+        made += 1
+        title = f"Change “{old}” to “{new}”" if new else f"Remove “{old}”"
+        result["findings"].append({
+            "n": max((f["n"] for f in result["findings"]), default=0) + 1, "category": "copy", "title": title,
+            "detail": "The team corrected this wording.", "fix": title + ".", "severity": "major", "kind": "violation",
+            "label": "Team correction", "rule_id": None, "rule_title": None, "rule_wording": None, "source": None,
+            "questions": [], "feedback": [], "box": None, "page": 1, "engine": "team", "dismissed": None})
+    result["wording_confirmed"] = True
+    review.refresh(result)
+    said = f"{made} wording change{'s' if made > 1 else ''} added to the fixes." if made else "Wording confirmed."
+    say(session, f"{said} The verdict is now **{result['verdict']['label']}**.")
+    store.save(session)
+    store.mirror_review(session, version)
+
+
+def confirm_website(session, version, there):
+    """The team says whether the web address really is at the bottom left of the creative."""
+    result = session["versions"][version - 1]
+    site = result.get("website")
+    if not site:
+        raise intake.UploadError("This review has no website check.")
+    url = site["url"]
+    point = next((f for f in result["findings"] if f.get("site")), None)
+    if there:
+        if point:
+            point["dismissed"] = f"Team confirmed {url} is at the bottom left"
+        said = f"{url} confirmed at the bottom left."
+    else:
+        if point:
+            point["dismissed"] = None
+        else:
+            title = f"Add {url} at the bottom left"
+            result["findings"].append({
+                "n": max((f["n"] for f in result["findings"]), default=0) + 1, "category": "layout", "title": title,
+                "detail": "The team says it is not there.", "fix": title + ".", "severity": "major", "kind": "violation",
+                "label": "Team correction", "rule_id": None, "rule_title": None, "rule_wording": None, "source": None,
+                "questions": [], "feedback": [], "box": None, "page": 1, "engine": "team", "dismissed": None,
+                "site": True})
+        said = f"{url} is added to the fixes."
+    site["confirmed"] = True
+    review.refresh(result)
+    say(session, f"{said} The verdict is now **{result['verdict']['label']}**.")
+    store.save(session)
+    store.mirror_review(session, version)
 
 
 def dismiss(session, version, number, reason):

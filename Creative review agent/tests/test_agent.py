@@ -16,7 +16,7 @@ import fitz
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
-from agent import checks, config, intake, llm, review, vision, logo
+from agent import chat, checks, config, intake, llm, review, vision, logo, photos
 from agent.knowledge import Knowledge
 
 HEADERS = {"X-Requested-With": "creative-review", "X-Account-Id": "DEM"}
@@ -297,7 +297,8 @@ class ApiTests(Base):
         self.assertEqual(kb.by_id["DEM-BRD-3"]["wording"], "Never stretch the logo.")
         self.assertEqual(kb.by_id["DEM-USER-001"]["title"], "Calm")
         self.assertEqual(self.upload(sid, png("#00AA00")).json()["stage"], "await_type")
-        self.assertEqual(self.say(sid, "yes it is a linkedin post")["stage"], "await_copy")
+        self.assertEqual(self.say(sid, "yes it is a linkedin post")["stage"], "await_poster")
+        self.assertEqual(self.say(sid, "Company page post")["stage"], "await_copy")
         asked = self.say(sid, "What is the logo rule?")
         self.assertEqual(asked["stage"], "await_copy")
         self.say(sid, "Meet NovaGriD AI")
@@ -390,6 +391,18 @@ class PeopleAndImageryTests(Base):
         self.assertFalse(any("Name not confirmed: Grace" in t or "Name differs" in t for t in titles))
         self.assertTrue(any(t.startswith("Job title not confirmed") for t in titles))
         self.assertTrue(any(t.startswith("Photo not confirmed") for t in titles))
+        self.assertNotEqual(self.run_ai(said)["verdict"]["key"], "ready")
+        folder = self.tmp / "knowledge" / "demo" / "people-photos"
+        folder.mkdir()
+        (folder / "DEM-PPL-2.jpg").write_bytes(png())
+        with mock.patch.object(photos, "used", return_value=set()):
+            wrong = next(f for f in self.run_ai(said)["findings"] if f["title"].startswith("Photo is not the approved"))
+        self.assertEqual((wrong["photo_of"], wrong["kind"]), ("DEM-PPL-2", "violation"))
+        with mock.patch.object(photos, "used", return_value={"DEM-PPL-2"}):
+            right = self.run_ai(said)
+        self.assertFalse(any(f["title"].startswith("Photo") for f in right["findings"]))
+        self.assertTrue(any(n.startswith("Photo confirmed") for n in right["notes"]))
+        self.assertIsNone(Knowledge("demo").person_photo("DEM-BRD-1"))
         said["pages"][0]["text"] = "Grace Hoper"
         again = [f["title"] for f in self.run_ai(said)["findings"]]
         self.assertTrue(any(t.startswith("Name differs from the profile") for t in again))
@@ -408,6 +421,102 @@ class PeopleAndImageryTests(Base):
                               "people": [{"name": None, "photo": True}]})
         self.assertTrue(any(f["category"] == "imagery" and f["kind"] == "violation" for f in result["findings"]))
 
+    def test_a_personal_post_needs_a_name_and_a_designation(self):
+        nobody = checks.check_people(self.kb, {1: "Big news"}, [], posted_as="person")
+        self.assertIn("Personal profile post with no name on it", [f["title"] for f in nobody])
+        self.assertEqual(checks.check_people(self.kb, {1: "Big news"}, [], posted_as="company"), [])
+        rec = self.kb.by_id["DEM-PPL-2"]
+        rec["job_title"] = "Rear Admiral"
+        missing = checks.check_people(self.kb, {1: "Grace Hopper"}, [], posted_as="company")
+        self.assertIn("Designation missing or wrong for Grace Hopper", [f["title"] for f in missing])
+        self.assertEqual(checks.check_people(self.kb, {1: "Grace Hopper, Rear Admiral"}, [], posted_as="person"), [])
+
+    def test_the_approved_photo_is_found_and_another_is_not(self):
+        import random
+        rng = random.Random(1)
+        def picture(name):
+            img = Image.new("RGB", (400, 400), "white")
+            draw = ImageDraw.Draw(img)
+            for _ in range(60):
+                x, y = rng.randrange(100, 300), rng.randrange(60, 270)
+                draw.ellipse((x, y, x + rng.randrange(15, 60), y + rng.randrange(15, 60)),
+                             fill=tuple(rng.randrange(256) for _ in range(3)))
+            img.save(self.tmp / name)
+            return self.tmp / name
+        one, other = picture("one.png"), picture("other.png")
+        page = Image.new("RGB", (1080, 1080), "#E0F1FB")
+        page.paste(Image.open(one).resize((320, 320)), (100, 600))
+        page.save(self.tmp / "page.png")
+        self.assertEqual(photos.used([self.tmp / "page.png"], {"a": one, "b": other}), {"a"})
+
+    def test_a_printed_name_is_not_taken_for_a_photo(self):
+        result = self.run_ai({"pages": [{"page": 1, "text": "Grace Hopper"}], "summary": "ok", "findings": [],
+                              "imagery": {"present": True, "items": ["a decorative ring"]},
+                              "people": [{"name": "Grace Hopper", "photo": True}]})
+        self.assertFalse(any("hoto" in f["title"] for f in result["findings"]))
+
+    def test_a_vague_finding_is_dropped_where_the_rule_asks_for_the_shape_seen(self):
+        rules = self.kb.rules_for("static_image", "linkedin")
+        next(r for r in rules if r["id"] == "DEM-BRD-3")["report_only_if"] = "infinity|wave"
+        said = lambda seen: {"findings": [{"rule_id": "DEM-BRD-3", "title": "Shape", "verdict": "violation",
+                                           "observation": seen}]}
+        self.assertEqual(vision.validate(self.kb, rules, said("Does not match."))["findings"], [])
+        self.assertEqual(len(vision.validate(self.kb, rules, said("It is an infinity sign."))["findings"]), 1)
+
+    def test_every_word_is_read_and_a_doubt_becomes_a_question(self):
+        (self.tmp / "knowledge" / "demo" / "records" / "words.yaml").write_text(json.dumps({"records": [
+            record("DEM-WRD-1", "voice", "Check every word.", authority="team_rule", check="words")]}), encoding="utf-8")
+        self.kb = Knowledge("demo")
+        main = json.dumps({"pages": [], "findings": []})
+        read = json.dumps({"lines": ["Recieve asdf NovaGrid AI"], "issues": [
+            {"word": "the exact word as printed", "type": "spelling", "reason": "Echoed."},
+            {"word": "Recieve", "type": "spelling", "suggestion": "Receive", "reason": "Misspelt."},
+            {"word": "asdf", "type": "question", "reason": "Looks like leftover text."},
+            {"word": "NovaGrid AI", "type": "question", "reason": "Unfamiliar."}]})
+        meta = intake.accept("demo", "post.png", png())
+        with mock.patch.object(config, "OPENROUTER_API_KEY", "test"):
+            with mock.patch.object(llm, "complete", side_effect=[main, read]):
+                result = review.run(self.kb, meta, {"type": "static_image", "platform": "linkedin", "copy": ""})
+        titles = [f["title"] for f in result["findings"]]
+        self.assertIn("Spelling or grammar: “Recieve”", titles)
+        self.assertIn("Is “asdf” necessary?", titles)
+        self.assertFalse(any("NovaGrid" in t or "exact word" in t for t in titles))
+        self.assertNotEqual(result["verdict"]["key"], "ready")
+        session = {"id": "0" * 32, "client": "demo", "account_id": "DEM", "versions": [result], "messages": []}
+        number = next(f["n"] for f in result["findings"] if f.get("ask"))
+        with mock.patch.object(chat, "say"), mock.patch.object(chat.store, "save"), mock.patch.object(chat.store, "mirror_review"):
+            chat.answer(session, 1, number, False, "as discussed")
+        changed = next(f for f in result["findings"] if f["n"] == number)
+        self.assertEqual((changed["title"], changed["kind"]), ("Change “asdf” to “as discussed”", "violation"))
+        self.assertEqual(result["wording"], ["Recieve asdf NovaGrid AI"])
+        with mock.patch.object(chat, "say"), mock.patch.object(chat.store, "save"), mock.patch.object(chat.store, "mirror_review"):
+            chat.confirm_wording(session, 1, {0: ""})
+        self.assertTrue(result["wording_confirmed"])
+        self.assertEqual(result["findings"][-1]["title"], "Remove “Recieve asdf NovaGrid AI”")
+        self.kb.accept_word("asdf")
+        self.assertIn("asdf", Knowledge("demo").accepted_words())
+
+    def test_the_team_can_correct_the_website_check(self):
+        from unittest import mock
+        from agent import chat
+        session = {"versions": [{"findings": [], "website": {"url": "demo.ai", "state": "found", "confirmed": False},
+                                 "covered": {}, "ai_ran": True}], "messages": []}
+        with mock.patch.object(chat.store, "save"), mock.patch.object(chat.store, "mirror_review"), \
+                mock.patch.object(chat.review, "refresh", lambda r: r.update(verdict={"label": "x"})), \
+                mock.patch.object(chat, "say"):
+            chat.confirm_website(session, 1, False)
+            point = session["versions"][0]["findings"][0]
+            self.assertEqual(point["title"], "Add demo.ai at the bottom left")
+            chat.confirm_website(session, 1, True)
+            self.assertTrue(point["dismissed"])
+
+    def test_the_website_must_be_at_the_bottom_left(self):
+        rec = {**self.kb.by_id["DEM-BRD-3"], "url": "demo.ai", "place": "bottom left"}
+        titles = lambda corner, lines: [f["title"] for f in checks.check_website(self.kb, rec, corner, lines)]
+        self.assertEqual(titles(True, []), [])
+        self.assertEqual(titles(False, ["Visit demo.ai"]), ["Website is not at the bottom left"])
+        self.assertEqual(titles(False, ["Hello"]), ["Website is missing: demo.ai"])
+
     def test_no_picture_is_reported_as_no_image_not_pass(self):
         result = self.run_ai({"pages": [{"page": 1, "text": "Hello"}], "summary": "ok", "findings": [{
             "rule_id": "DEM-BRD-3", "category": "imagery", "verdict": "violation", "severity": "major",
@@ -419,7 +528,7 @@ class PeopleAndImageryTests(Base):
 
     def test_an_answer_that_does_not_say_is_not_a_pass(self):
         result = self.run_ai({"pages": [{"page": 1, "text": "Hello"}], "summary": "ok", "findings": []})
-        self.assertEqual(next(c for c in result["scorecard"] if c["key"] == "imagery")["state"], "part")
+        self.assertEqual(next(c for c in result["scorecard"] if c["key"] == "imagery")["state"], "skipped")
 
     def test_people_never_reach_the_ai_prompt(self):
         seen = []

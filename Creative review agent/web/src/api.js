@@ -43,6 +43,10 @@ export const api = {
     return call(`/api/session/${id}/upload`, { method: "POST", body: form, headers: as(account) });
   },
   confirm: (id, account, edits) => call(`/api/session/${id}/rules`, json(account, edits)),
+  answer: (id, account, version, number, keep, change) =>
+    call(`/api/session/${id}/answer`, json(account, { version, number, keep, change })),
+  wording: (id, account, version, changes) => call(`/api/session/${id}/wording`, json(account, { version, changes })),
+  website: (id, account, version, there) => call(`/api/session/${id}/website`, json(account, { version, there })),
   dismiss: (id, account, version, number, reason) =>
     call(`/api/session/${id}/dismiss`, json(account, { version, number, reason })),
   rules: (account) => call(`/api/accounts/${encodeURIComponent(account)}/rules`),

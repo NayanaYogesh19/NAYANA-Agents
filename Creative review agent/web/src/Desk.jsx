@@ -12,7 +12,7 @@ const STEPS = [
 
 export default function Desk({ session, version, setVersion, focus, setFocus, onAsk, onDismiss }) {
   const reviews = session.versions;
-  const review = !session.busy && !["await_type", "await_platform", "await_copy"].includes(session.stage)
+  const review = !session.busy && !["await_type", "await_platform", "await_poster", "await_copy"].includes(session.stage)
     ? reviews[version - 1] : null;
 
   if (review) {
@@ -170,8 +170,15 @@ function Result({ session, review, version, setVersion, focus, setFocus, onAsk, 
                   {total > 1 && <span className="tag">page {f.page}</span>}
                 </div>
                 <h4>{f.title}</h4>
+                {(f.feedback ?? []).map((s) => <p key={s.title} className="said"><b>Client feedback</b> {s.wording}</p>)}
                 <p>{f.detail}</p>
                 <p className="fix"><b>Fix</b> {f.fix}</p>
+                {f.photo_of && (
+                  <figure className="profilephoto">
+                    <img src={`/api/accounts/${session.account_id}/people/${f.photo_of}/photo`} alt={f.rule_title} />
+                    <figcaption>LinkedIn photo of {f.rule_title}</figcaption>
+                  </figure>
+                )}
                 {f.rule_id && (
                   <details>
                     <summary>Why? Rule {f.rule_id}</summary>

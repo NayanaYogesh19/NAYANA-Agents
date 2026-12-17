@@ -1,7 +1,7 @@
 """Runs every check on one creative and produces a standard scorecard and verdict."""
 import time
 
-from . import checks, intake, llm, vision
+from . import checks, intake, llm, photos, vision, words
 from .knowledge import CATEGORIES
 
 TYPES = {
@@ -38,7 +38,8 @@ def scorecard(findings, covered):
     cards = []
     for key, name in CATEGORIES:
         live = [f for f in findings if f["category"] == key and not f["dismissed"]]
-        if any(f["kind"] == "violation" and f["severity"] != "suggestion" for f in live):
+        # a point still to be compared by a person is something to act on, so it is not a pass either
+        if any(f["severity"] != "suggestion" for f in live):
             state = "fix"
         else:
             state = covered.get(key, "skipped")
@@ -62,7 +63,7 @@ def run(kb, meta, context, progress=lambda step: None):
     if images:
         swatches = checks.palette(kb, images)
         findings += checks.check_colour(kb, swatches)
-        covered["colour"] = "part"  # palette measured; how colour is used needs eyes
+        covered["colour"] = "pass"  # the measured colour rules decide
 
     findings += checks.check_measured(kb, rules, meta, images, folder)
     found, settled = checks.check_logo(kb, rules, images)
@@ -75,7 +76,7 @@ def run(kb, meta, context, progress=lambda step: None):
         findings += found
         if typed:
             covered["readability"] = "pass"
-            covered["typography"] = "part"  # measured; the typeface itself is the AI's reading
+            covered["typography"] = "pass"  # team decision: pass when every measured type rule passes
 
     if meta["ext"] == "pdf":
         progress("Reading fonts and testing contrast")
@@ -120,20 +121,72 @@ def run(kb, meta, context, progress=lambda step: None):
                     if key == "typography" and meta["ext"] not in ("pdf", "pptx"):
                         continue  # measured, but the typeface itself cannot be read from a picture
                     covered[key] = "pass"
-                # no picture is "No image", never a pass; an answer that did not say is only partly checked
-                covered["imagery"] = "none" if imagery_present is False else "pass" if imagery_present else "part"
+                # no picture is "No image", never a pass; an answer that did not say leaves it not checked
+                covered["imagery"] = "none" if imagery_present is False else "pass" if imagery_present else "skipped"
             if len(images) > vision.MAX_PAGES:
                 ai_ran = False
                 notes.append(f"The AI looked at the first {vision.MAX_PAGES} pages only.")
             if meta["ext"] not in ("pdf", "pptx"):
                 texts, read_by_ai = result["pages_text"], True
 
+    wording = []  # every line read, shown to the team to confirm
+    word_rule = next((r for r in rules if r.get("check") == "words"), None)
+    website = None  # what the popup says about the web address
+    if word_rule and llm.available():
+        progress("Reading every word")
+        try:
+            issues, wording = words.check(images, context.get("copy"), "\n".join(texts.values()) if not images else None,
+                                 sorted({kb.wording(r) for r in kb.name_rules()}), kb.accepted_words())
+        except llm.LLMError as exc:
+            notes.append(f"The word check did not run: {exc}")
+        else:
+            # this check replaces the general remarks on wording
+            findings = [f for f in findings if not (f["rule_id"] is None and f["category"] == "copy")]
+            for issue in issues:
+                word, where = issue["word"], f" In: “{issue['sentence']}”." if issue["sentence"] else ""
+                if issue["kind"] == "spelling":
+                    findings.append(checks.finding(
+                        kb, word_rule, f"Spelling or grammar: “{word}”", issue["reason"] + where,
+                        f"Change it to “{issue['suggestion']}”." if issue["suggestion"] else "Correct it.",
+                        category="copy", engine="ai"))
+                else:
+                    findings.append(checks.finding(
+                        kb, word_rule, f"Is “{word}” necessary?", issue["reason"] + where,
+                        "Answer the question: keep it, or remove it.", kind="check", category="copy", engine="ai"))
+                    findings[-1]["ask"] = {"word": word, "reason": issue["reason"], "sentence": issue["sentence"]}
+
+            site_rule = next((r for r in rules if r.get("check") == "website"), None)
+            if site_rule and images:
+                url = str(site_rule.get("url", ""))
+                try:
+                    corner = words.in_bottom_left(images[0], url)
+                except llm.LLMError as exc:
+                    notes.append(f"The website check did not run: {exc}")
+                else:
+                    found = checks.check_website(kb, site_rule, corner, wording)
+                    state = "found"
+                    if found:
+                        state = "missing" if found[0]["title"].startswith("Website is missing") else "misplaced"
+                        found[0]["site"] = True
+                        findings += found
+                    website = {"url": url, "state": state, "confirmed": False}
+
     progress("Checking names, taglines and buttons")
     for page, text in texts.items():
         findings += checks.check_names(kb, text, page=page, engine="ai" if read_by_ai else "measured")
     # people can only be confirmed by a person, from their LinkedIn profile
     people_texts = {**texts, 0: context.get("copy") or ""} if context.get("copy") else texts
-    findings += checks.check_people(kb, people_texts, people_seen)
+    approved = None
+    # only look for approved photos when the creative may show a person
+    if images and (people_seen is None or any(p.get("photo") for p in people_seen)):
+        progress("Comparing photos with the approved photos")
+        on_file = {r["id"]: kb.person_photo(r["id"]) for r in kb.records if r.get("check") == "person" and r.get("names")}
+        on_file = {k: v for k, v in on_file.items() if v}
+        if on_file:
+            approved = photos.used(images, on_file)
+            for rid in sorted(approved):
+                notes.append(f"Photo confirmed: the approved photo of {kb.by_id[rid]['title']} is used.")
+    findings += checks.check_people(kb, people_texts, people_seen, posted_as=context.get("posted_as"), approved=approved)
     if context.get("copy"):
         for f in checks.check_names(kb, context["copy"]):
             f["detail"] = "In your caption: " + f["detail"]
@@ -151,12 +204,14 @@ def run(kb, meta, context, progress=lambda step: None):
     unique.sort(key=lambda f: (SEVERITY_ORDER[f["severity"]], f["kind"] != "violation", f["page"]))
     for n, f in enumerate(unique, 1):
         f["n"] = n
+        f["feedback"] = kb.feedback_for(f)
     return refresh({
         "created": time.strftime("%Y-%m-%d %H:%M"),
         "file": meta["name"], "upload_id": meta["id"], "sha256": meta["sha256"],
         "pages": meta["pages"], "context": context, "findings": unique, "palette": swatches,
         "covered": covered, "ai_ran": ai_ran, "imagery_seen": imagery_items, "summary": summary, "notes": notes,
-        "rules_checked": len(rules), "passed": passed,
+        "rules_checked": len(rules), "passed": passed, "wording": wording, "wording_confirmed": False,
+        "website": website,
     })
 
 

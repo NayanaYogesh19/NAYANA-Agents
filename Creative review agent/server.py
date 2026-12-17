@@ -208,6 +208,15 @@ def restore_examples(account_id: str):
     return _examples(kb)
 
 
+@app.get("/api/accounts/{account_id}/people/{person_id}/photo")
+def person_photo(account_id: str, person_id: str):
+    """A listed person's profile photo, for a reviewer to compare by eye. It is never sent to the AI."""
+    path = Knowledge(_account(account_id)["slug"]).person_photo(person_id)
+    if not path:
+        raise HTTPException(404, "No photo for that person.")
+    return FileResponse(path)
+
+
 @app.get("/api/accounts/{account_id}/examples/{asset_id}")
 def example(account_id: str, asset_id: str):
     """A picture of one approved example of this account: the image itself, or the first page of a PDF."""
@@ -267,6 +276,56 @@ def upload(session_id: str, request: Request, file: UploadFile = File(...)):
         raise HTTPException(400, str(exc))
     chat.on_upload(session, meta)
     store.save(session)
+    return session
+
+
+class Answer(BaseModel):
+    version: int
+    number: int
+    keep: bool
+    change: str = ""
+
+
+@app.post("/api/session/{session_id}/answer")
+def answer(session_id: str, body: Answer, request: Request):
+    session = _ready(session_id, request)
+    _version(session, body.version)
+    try:
+        chat.answer(session, body.version, body.number, body.keep, body.change)
+    except intake.UploadError as exc:
+        raise HTTPException(404, str(exc))
+    return session
+
+
+class Wording(BaseModel):
+    version: int
+    changes: dict[int, str]
+
+
+@app.post("/api/session/{session_id}/wording")
+def wording(session_id: str, body: Wording, request: Request):
+    session = _ready(session_id, request)
+    _version(session, body.version)
+    try:
+        chat.confirm_wording(session, body.version, body.changes)
+    except intake.UploadError as exc:
+        raise HTTPException(404, str(exc))
+    return session
+
+
+class Website(BaseModel):
+    version: int
+    there: bool
+
+
+@app.post("/api/session/{session_id}/website")
+def website(session_id: str, body: Website, request: Request):
+    session = _ready(session_id, request)
+    _version(session, body.version)
+    try:
+        chat.confirm_website(session, body.version, body.there)
+    except intake.UploadError as exc:
+        raise HTTPException(404, str(exc))
     return session
 
 

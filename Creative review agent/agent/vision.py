@@ -1,5 +1,7 @@
 """The AI visual review. Its output is checked here before anything reaches the user."""
-from . import llm
+import re
+
+from . import accounts, llm
 from .checks import finding
 
 MAX_PAGES = 8
@@ -21,7 +23,8 @@ Rules:
 - "imagery" says what pictures the creative holds. present is true only if there is a photograph, illustration, icon or
   graphic other than the logo and plain text, and false if there is only text, shapes and the logo. List each in items.
 - "people" lists every person NAMED in the text or SHOWN in a photo: the name as printed (or null), the job title printed
-  with it (or null) and whether a photo of them appears. Never say a person is correctly named or pictured. You cannot recognise anyone.
+  with it (or null) and whether a photo of them appears. "photo" is true only when a photograph of a human being is
+  visible on the page; a name and job title printed as text, with no picture of a person, is false. Never say a person is correctly named or pictured. You cannot recognise anyone.
 - Plain, short English.
 Answer with JSON only:
 {"pages":[{"page":1,"text":"all text you can read, exactly as printed"}],
@@ -65,7 +68,7 @@ def _examples(kb, creative_type):
 def review(kb, rules, image_paths, context, slide_text=None):
     # people are compared with their profiles by checks.check_people, and their names stay out of the prompt
     lines = [f"{r['id']} | {kb.label(r)} | {kb.severity(r)} | {r.get('title')} | {kb.wording(r)}"
-             for r in rules if r.get("check") != "person"]
+             for r in rules if r.get("check") not in ("person", "words", "website")]
     content = [{"type": "text", "text": "RULES\n" + "\n".join(lines)}]
     for title, path in kb.logo_images()[:8]:
         backdrop = _backdrop(kb) if "white" in path.name.lower() else "white"
@@ -73,6 +76,11 @@ def review(kb, rules, image_paths, context, slide_text=None):
     content.append({"type": "text", "text": (
         f"CREATIVE TO REVIEW\nType: {context['type_label']}\nPlatform: {context['platform_label']}\n"
         f"Caption or notes from the designer: {context.get('copy') or 'none'}")})
+    for r in rules:
+        art = accounts.inside(kb.folder, r.get("reference_image", ""))
+        if art:
+            content += [{"type": "text", "text": f"Reference image for rule {r['id']} (the approved design element, "
+                                                "NOT the creative). Compare its SHAPE only, never its colour:"}, llm.image_part(art, 600)]
     for example in _examples(kb, context["type"]):
         if example["kind"] == "Not allowed":
             note = (f"NOT ALLOWED example, not the creative: {example['title']}. {example['reason']} "
@@ -109,6 +117,10 @@ def validate(kb, rules, data):
         # a typeface cannot be identified reliably from a picture, and unsure findings are not reported
         if not (item.get("verdict") == "violation" and not (rec and rec.get("subcategory") == "typography")):
             continue
+        # some rules are only believed when the model says what it actually saw, not just "does not match"
+        needs = rec and rec.get("report_only_if")
+        if needs and not re.search(needs, str(item.get("observation", "")), re.I):
+            continue
         severity = item.get("severity") if item.get("severity") in _SEVERITIES else None
         try:
             page = max(1, int(item.get("page") or 1))
@@ -125,12 +137,16 @@ def validate(kb, rules, data):
         if isinstance(p, dict) and isinstance(p.get("page"), int):
             pages[p["page"]] = str(p.get("text", ""))
     imagery = data.get("imagery") if isinstance(data.get("imagery"), dict) else {}
+    items = [str(i)[:120] for i in (imagery.get("items") or []) if isinstance(i, str)][:10]
+    # the model sometimes reports a photo for a name that is only printed: its own list of pictures must hold a person
+    pictured = any(re.search(r"\b(person|people|man|woman|men|women|portrait|headshot|photo|photograph|speaker|face|team)\b",
+                             i, re.I) for i in items)
     people = [{"name": str(p.get("name") or "")[:80] or None, "title": str(p.get("title") or "")[:120] or None,
-               "photo": p.get("photo") is True}
+               "photo": pictured and p.get("photo") is True}
               for p in (data.get("people") or []) if isinstance(p, dict)][:20]
     return {
         "imagery_present": imagery.get("present") if isinstance(imagery.get("present"), bool) else None,
-        "imagery_items": [str(i)[:120] for i in (imagery.get("items") or []) if isinstance(i, str)][:10],
+        "imagery_items": items,
         "people": people if "people" in data else None,
         "findings": findings,
         "pages_text": pages,

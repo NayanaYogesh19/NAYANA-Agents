@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
 import Chat from "./Chat.jsx";
 import Desk from "./Desk.jsx";
+import History from "./History.jsx";
 import Home from "./Home.jsx";
+import Ask from "./Ask.jsx";
 import BrandPanel from "./Panels.jsx";
 import Rules from "./Rules.jsx";
 import Icon from "./Icon.jsx";
@@ -204,6 +206,12 @@ export default function App() {
               <button type="button" className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Review</button>
             </div>
           )}
+          {!home && (
+            <button type="button" className="button new-top" onClick={() => open(account, { fresh: true })} disabled={!account}>
+              <Icon name="plus" size={16} /> <span>New review</span>
+            </button>
+          )}
+          <History account={account} current={session?.id} onPick={(id) => open(account, { sessionId: id })} />
           {!home && <button type="button" className={`button ghost rules-button ${rules ? "on" : ""}`} disabled={!active || mustConfirm}
             aria-pressed={rules} onClick={() => setRules(!rules)}>
             <Icon name={rules ? "close" : "check"} size={16} /> <span>{rules ? "Close rules" : "Rules"}</span>
@@ -226,6 +234,12 @@ export default function App() {
             <Desk key={`desk-${session.id}`} session={session} version={version}
               setVersion={(v) => { setVersion(v); setFocus(null); }} focus={focus} setFocus={setFocus} onAsk={send}
               onDismiss={(v, n, reason) => act(null, (id, acc) => api.dismiss(id, acc, v, n, reason))} />
+          )}
+          {desk && !session.busy && session.versions[version - 1] && (
+            <Ask key={`ask-${session.id}-${version}`} review={session.versions[version - 1]}
+              onAnswer={(n, keep, change) => act(null, (id, acc) => api.answer(id, acc, version, n, keep, change))}
+              onWebsite={(there) => act(null, (id, acc) => api.website(id, acc, version, there))}
+              onWording={(changes) => act(null, (id, acc) => api.wording(id, acc, version, changes))} />
           )}
           {home && (
             <Home accounts={info.accounts} account={active} onStart={() => setStarted(true)}
