@@ -1,4 +1,4 @@
-"""Saves conversations and review history on disk, and mirrors reviews to Supabase if configured."""
+"""Saves conversations and review history in self-hosted PostgreSQL (or JSON files locally) and optionally mirrors to Supabase."""
 import json
 import re
 import threading
@@ -7,7 +7,7 @@ import uuid
 
 import httpx
 
-from . import config
+from . import config, db
 
 _lock = threading.RLock()
 _cache = {}
@@ -17,9 +17,10 @@ def _path(slug, session_id):
     return config.DATA_DIR / slug / "sessions" / f"{session_id}.json"
 
 
-def new_session(client_slug, account_id):
+def new_session(client_slug, account_id, user_email=None):
     session = {
-        "id": uuid.uuid4().hex, "client": client_slug, "account_id": account_id, "created": time.strftime("%Y-%m-%d %H:%M"),
+        "id": uuid.uuid4().hex, "client": client_slug, "account_id": account_id, "user_email": user_email,
+        "created": time.strftime("%Y-%m-%d %H:%M"),
         "messages": [], "stage": "await_file", "upload": None, "context": {}, "versions": [],
         "busy": False, "step": "",
     }
@@ -31,6 +32,12 @@ def new_session(client_slug, account_id):
 def get(session_id):
     if not re.fullmatch(r"[0-9a-f]{32}", session_id or ""):
         return None
+    if db.enabled():
+        session = db.get_session(session_id)
+        if session is not None:
+            with _lock:
+                _cache[session_id] = session
+        return session
     with _lock:
         if session_id not in _cache:
             for path in config.DATA_DIR.glob(f"*/sessions/{session_id}.json"):
@@ -43,6 +50,10 @@ def get(session_id):
 
 def save(session):
     with _lock:
+        _cache[session["id"]] = session
+        if db.enabled():
+            db.save_session(session)
+            return
         path = _path(session["client"], session["id"])
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -58,6 +69,8 @@ def save(session):
 
 
 def history(client_slug, limit=15):
+    if db.enabled():
+        return db.history(client_slug, limit=limit)
     items = []
     folder = config.DATA_DIR / client_slug / "sessions"
     with _lock:  # Windows cannot replace a file while it is being read
@@ -74,7 +87,9 @@ def history(client_slug, limit=15):
 
 
 def mirror_review(session, version):
-    """Best effort copy to Supabase. The local file stays the working copy."""
+    """Persist review record to PostgreSQL and optionally mirror to Supabase."""
+    if db.enabled():
+        db.save_review(session, version)
     if not (config.SUPABASE_URL and config.SUPABASE_SERVICE_ROLE_KEY):
         return
     result = session["versions"][version - 1]

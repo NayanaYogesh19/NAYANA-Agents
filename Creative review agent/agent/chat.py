@@ -2,7 +2,7 @@
 import re
 import threading
 
-from . import accounts, intake, llm, review, store
+from . import accounts, celery_app, intake, llm, review, store
 from .knowledge import Knowledge
 
 _TYPE_WORDS = [
@@ -35,9 +35,9 @@ def not_connected(name):
             "rule questions for this account. Add its records under its knowledge folder, then start a new chat.")
 
 
-def start(client_slug):
+def start(client_slug, user_email=None):
     account = accounts.by_slug(client_slug)
-    session = store.new_session(client_slug, account["id"])
+    session = store.new_session(client_slug, account["id"], user_email=user_email)
     if Knowledge(client_slug).connected:
         say(session, f"Hi, I’m your creative reviewer for **{account['name']}**. First check the rules, then give me "
                      f"the design (image, PDF or PowerPoint) and I’ll check it against them before the client sees "
@@ -130,31 +130,44 @@ def _ask_next(session):
         _run(session)
 
 
-def _run(session):
+def execute_review(session_id, persist_progress=False):
+    """Run the review for a session; called by the Celery worker or a local thread."""
+    session = store.get(session_id)
+    if not session or not session.get("upload"):
+        return
     meta, ctx = session["upload"], session["context"]
-    session.update(busy=True, step="Starting", stage="reviewing")
+
+    def on_progress(step):
+        session["step"] = step
+        if persist_progress:
+            store.save(session)
+
+    try:
+        kb = Knowledge(session["client"])
+        result = review.run(kb, meta, ctx, progress=on_progress)
+    except Exception as exc:  # the chat must never be left hanging
+        print(f"Review failed: {type(exc).__name__}: {exc}")
+        session["stage"] = "await_file"
+        say(session, "Something went wrong while reviewing that file. Please upload it again.")
+    else:
+        previous = session["versions"][-1] if session["versions"] else None
+        if previous:
+            result["changes"] = review.compare(previous, result)
+        session["versions"].append(result)
+        session["stage"] = "done"
+        _announce(session, result)
+        store.mirror_review(session, len(session["versions"]))
+    session.update(busy=False, step="")
     store.save(session)
 
-    def work():
-        try:
-            kb = Knowledge(session["client"])
-            result = review.run(kb, meta, ctx, progress=lambda s: session.update(step=s))
-        except Exception as exc:  # the chat must never be left hanging
-            print(f"Review failed: {type(exc).__name__}: {exc}")
-            session["stage"] = "await_file"
-            say(session, "Something went wrong while reviewing that file. Please upload it again.")
-        else:
-            previous = session["versions"][-1] if session["versions"] else None
-            if previous:
-                result["changes"] = review.compare(previous, result)
-            session["versions"].append(result)
-            session["stage"] = "done"
-            _announce(session, result)
-            store.mirror_review(session, len(session["versions"]))
-        session.update(busy=False, step="")
-        store.save(session)
 
-    threading.Thread(target=work, daemon=True).start()
+def _run(session):
+    session.update(busy=True, step="Starting", stage="reviewing")
+    store.save(session)
+    if celery_app.enabled():
+        celery_app.enqueue_review(session["id"])
+    else:
+        threading.Thread(target=execute_review, args=(session["id"],), daemon=True).start()
 
 
 def _announce(session, result):

@@ -1,9 +1,10 @@
 const HEADERS = { "X-Requested-With": "creative-review" };
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, auth = "") {
     super(message);
     this.status = status;
+    this.auth = auth;
   }
 }
 
@@ -17,7 +18,7 @@ async function call(path, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     const detail = typeof data.detail === "string" ? data.detail : "Something went wrong.";
-    throw new ApiError(detail, response.status);
+    throw new ApiError(detail, response.status, data.auth || "");
   }
   return data;
 }
@@ -34,6 +35,7 @@ const json = (account, body) => ({
 export const api = {
   info: () => call("/api/info"),
   login: (code) => call("/api/login", json("", { code })),
+  logout: () => call("/api/auth/logout", { method: "POST" }),
   create: (account) => call(`/api/session?account=${encodeURIComponent(account)}`, { method: "POST" }),
   read: (id, account) => call(`/api/session/${id}`, { headers: as(account) }),
   send: (id, account, text) => call(`/api/session/${id}/message`, json(account, { text })),

@@ -44,7 +44,26 @@ Without the AI layer the app says which areas were not checked and never reports
 
 The AI cannot invent rules: rule IDs it returns are verified, anything without a rule is labelled a reviewer suggestion, and unapproved or advisory rules never rank above "suggestion".
 
-## Run it
+## Tech stack
+
+- **Frontend:** React 18 + Vite 6 + Tailwind CSS
+- **Backend:** FastAPI (Python 3.11+)
+- **Database:** Self-hosted PostgreSQL (`DATABASE_URL`, with automatic local JSON fallback when unset)
+- **AI model:** OpenRouter (`OPENROUTER_API_KEY`)
+- **Automation:** Celery + Redis (`CELERY_BROKER_URL`, with in-process thread fallback when unset)
+- **Auth:** Google Sign-In OAuth 2.0 (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`)
+- **Hosting:** Docker + nginx (`Dockerfile`, `docker-compose.yml`, `deploy/nginx.conf`)
+
+## Run it (Docker / td-server)
+
+1. Copy `.env.example` to `.env` and fill in `OPENROUTER_API_KEY`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `SESSION_SECRET`.
+2. Start PostgreSQL, Redis, FastAPI, Celery worker/beat, and nginx:
+
+```
+docker compose up --build -d
+```
+
+## Run it locally
 
 Needs Python 3.11+ and Node 18+.
 

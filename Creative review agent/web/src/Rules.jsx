@@ -38,7 +38,7 @@ function Visuals({ text }) {
  * The account's rules, editable. Shown on request, and required before each new creative, when nothing else can
  * be done until the team saves them.
  */
-export default function Rules({ account, required, error: saveError, onSave }) {
+export default function Rules({ account, required, error: saveError, onSave, onClose }) {
   const [sections, setSections] = useState(null);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -46,6 +46,13 @@ export default function Rules({ account, required, error: saveError, onSave }) {
   const [edits, setEdits] = useState({}); // rule id -> new text
   const [extra, setExtra] = useState(BLANK);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!onClose) return undefined;
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [onClose]);
 
   const [examples, setExamples] = useState({ items: [], removed: 0 });
   useEffect(() => { api.examples(account.id).then(setExamples).catch(() => {}); }, [account.id]);
@@ -93,24 +100,33 @@ export default function Rules({ account, required, error: saveError, onSave }) {
   const cancel = (id) => setEdits(({ [id]: _, ...rest }) => rest);
 
   return (
-    <section className="rules" aria-label={`${account.name} rules`}>
-      <div className="rules-top">
-        <div className="wrap">
-          <div className="rules-title">
-            <div>
-              <h2>{required ? `Top ${top || ""} rules for this creative` : `${account.name} rules`}</h2>
-              <p>
-                {required
-                  ? `Change anything that differs, then save. Every other ${account.name} rule that applies is still checked.`
-                  : `${total} rules. Changes apply to every review from now on.`}
-              </p>
+    <div className="rules" role="dialog" aria-modal="true" aria-label={`${account.name} rules`}
+      onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}>
+      <section className="rules-dialog">
+        <div className="rules-top">
+          <div className="wrap">
+            <div className="rules-title">
+              <div>
+                <h2>{required ? `Top ${top || ""} rules for this creative` : `${account.name} rules`}</h2>
+                <p>
+                  {required
+                    ? `Review and confirm before uploading. Every other ${account.name} rule that applies is still checked.`
+                    : `${total} rules. Changes apply to every review from now on.`}
+                </p>
+              </div>
+              <div className="rules-head-right">
+                {required && (
+                  <ol className="flow">
+                    {STEPS.map((step, i) => <li key={step} className={i ? "" : "current"}><i>{i + 1}</i>{step}</li>)}
+                  </ol>
+                )}
+                {onClose && (
+                  <button type="button" className="icon-button" onClick={onClose} aria-label="Close rules popup" title="Close">
+                    <Icon name="close" size={18} />
+                  </button>
+                )}
+              </div>
             </div>
-            {required && (
-              <ol className="flow">
-                {STEPS.map((step, i) => <li key={step} className={i ? "" : "current"}><i>{i + 1}</i>{step}</li>)}
-              </ol>
-            )}
-          </div>
           {!required && <label className="search">
             <Icon name="search" size={17} />
             <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
@@ -215,6 +231,7 @@ export default function Rules({ account, required, error: saveError, onSave }) {
           </div>
         </div>
       )}
-    </section>
+      </section>
+    </div>
   );
 }

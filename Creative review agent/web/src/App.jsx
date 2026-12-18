@@ -3,7 +3,6 @@ import { api } from "./api.js";
 import Chat from "./Chat.jsx";
 import Desk from "./Desk.jsx";
 import History from "./History.jsx";
-import Home from "./Home.jsx";
 import Ask from "./Ask.jsx";
 import BrandPanel from "./Panels.jsx";
 import Rules from "./Rules.jsx";
@@ -24,26 +23,26 @@ const remember = (account, session) => {
 const forgetChats = () => {
   try { localStorage.setItem(REMEMBER, JSON.stringify({ ...memory(), sessions: {} })); } catch { /* storage is optional */ }
 };
-const THEME_KEYS = ["button", "button_text", "button_dark", "button_dark_text", "link", "link_dark", "highlight",
-  "sidebar", "ink", "ink_soft", "page_from", "page_to", "cta_from", "cta_to", "cta_text", "font_body", "font_heading", "radius"];
 
 export default function App() {
   const [info, setInfo] = useState(null);
   const [account, setAccount] = useState("");
   const [session, setSession] = useState(null);
-  const [locked, setLocked] = useState(false);
+  const [locked, setLocked] = useState(""); // "" | "code" | "google"
   const [error, setError] = useState("");
   const [sending, setSending] = useState(null); // {id, text} of the request in flight
   const [version, setVersion] = useState(1);
   const [focus, setFocus] = useState(null);
-  const [drawer, setDrawer] = useState(false); // brand profile on small screens
+  const [drawer, setDrawer] = useState(false); // brand profile drawer
   const [view, setView] = useState("chat"); // which pane a phone shows
-  const [rules, setRules] = useState(false); // the account's rule list, over the workspace
-  const [started, setStarted] = useState(false); // "Start review" pressed on the home page
+  const [rules, setRules] = useState(false); // the account's rule list popup
+  const [pendingFile, setPendingFile] = useState(null); // file dropped/pasted before rules confirmation
+  const [wantsUpload, setWantsUpload] = useState(false); // user clicked Upload before rules confirmation
   const [dragging, setDragging] = useState(false);
   const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "light");
   const current = useRef(null);
   const ticket = useRef(0);
+  const pickerRef = useRef(null);
 
   const show = useCallback((next) => {
     if (!current.current || current.current.id !== next.id || next.versions.length !== current.current.versions.length) {
@@ -66,7 +65,8 @@ export default function App() {
     setError("");
     setDrawer(false);
     setRules(false);
-    setStarted(false);
+    setPendingFile(null);
+    setWantsUpload(false);
     setView("chat");
     remember(id);
     try {
@@ -75,7 +75,7 @@ export default function App() {
       if (mine === ticket.current) show(next);
     } catch (e) {
       if (mine !== ticket.current) return;
-      if (e.status === 401) setLocked(true);
+      if (e.status === 401) setLocked(e.auth === "google" ? "google" : "code");
       setError(e.message);
     }
   }, [show]);
@@ -84,7 +84,7 @@ export default function App() {
     try {
       const data = await api.info();
       setInfo(data);
-      setLocked(false);
+      setLocked("");
       // every visit starts on a blank chat; earlier reviews stay under History
       const { last } = memory();
       forgetChats();
@@ -93,25 +93,12 @@ export default function App() {
       if (first) await open(first);
       else setError("No accounts are set up yet. See knowledge/README.md.");
     } catch (e) {
-      if (e.status === 401) setLocked(true);
+      if (e.status === 401) setLocked(e.auth === "google" ? "google" : "code");
       else setError(e.message);
     }
   }, [open]);
 
   useEffect(() => { boot(); }, [boot]);
-
-  // wear the active account's website colours
-  const look = info?.accounts.find((a) => a.id === account)?.theme;
-  const lookKey = JSON.stringify(look ?? {});
-  useEffect(() => {
-    const root = document.documentElement.style;
-    for (const key of THEME_KEYS) {
-      const value = look?.[key];
-      const name = `--brand-${key.replace(/_/g, "-")}`;
-      if (value === undefined) root.removeProperty(name);
-      else root.setProperty(name, key === "radius" ? `${value}px` : key.startsWith("font") ? `"${value}"` : value);
-    }
-  }, [lookKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -141,7 +128,7 @@ export default function App() {
       accept(await work(from.id, from.account_id));
       return true;
     } catch (e) {
-      if (e.status === 401) setLocked(true);
+      if (e.status === 401) setLocked(e.auth === "google" ? "google" : "code");
       if (current.current?.id === from.id) setError(e.message);
       return false;
     } finally {
@@ -153,12 +140,15 @@ export default function App() {
   const send = useCallback((text) => { setView("chat"); return act(text, (id, acc) => api.send(id, acc, text)); }, [act]);
   const upload = useCallback((file) => {
     if (!current.current || current.current.busy) return;
-    setStarted(true);
     const limit = info?.max_mb ?? 25;
     if (active && !active.connected) setError(`No approved brand rules are connected for ${active.name} yet.`);
-    else if (!current.current.rules_ok && !current.current.versions.length) setError("Check and save the rules first.");
     else if (file.size > limit * 1024 * 1024) setError(`That file is over the ${limit} MB limit.`);
-    else act(`📎 ${file.name}`, (id, acc) => api.upload(id, acc, file));
+    else if (!current.current.rules_ok && !current.current.versions.length) {
+      setError("");
+      setPendingFile(file);
+    } else {
+      act(`📎 ${file.name}`, (id, acc) => api.upload(id, acc, file));
+    }
   }, [act, info, active]);
 
   useEffect(() => {
@@ -167,29 +157,66 @@ export default function App() {
     return () => window.removeEventListener("paste", paste);
   }, [upload]);
 
+  if (locked === "google") return <GoogleSignIn />;
   if (locked) return <Lock onDone={boot} />;
 
-  // a new creative starts only after the rules have been read and saved
-  const mustConfirm = !!session && !!active?.connected && !session.rules_ok && !session.versions.length && !session.busy;
+  // confirm rules before the first upload when triggered, or when opened via Rules button
+  const needConfirm = !!session && !!active?.connected && !session.rules_ok && !session.versions.length && !session.busy;
+  const mustConfirm = !!pendingFile && needConfirm;
+  const requestUpload = useCallback(() => {
+    if (!current.current || current.current.busy) return;
+    if (active && !active.connected) {
+      setError(`No approved brand rules are connected for ${active.name} yet.`);
+      return;
+    }
+    if (!current.current.rules_ok && !current.current.versions.length) {
+      setError("");
+      setWantsUpload(true);
+      setRules(true);
+      return;
+    }
+    pickerRef.current?.click();
+  }, [active]);
+
+  const closeRules = useCallback(() => {
+    setRules(false);
+    setPendingFile(null);
+    setWantsUpload(false);
+  }, []);
+
   const saveRules = async (edits) => {
+    const queued = pendingFile;
+    const openPickerAfter = wantsUpload && !queued;
     const ok = await act(null, (id, acc) => api.confirm(id, acc, edits));
-    if (ok) refreshAccounts();
+    if (ok) {
+      refreshAccounts();
+      setPendingFile(null);
+      setWantsUpload(false);
+      if (queued) {
+        act(`📎 ${queued.name}`, (id, acc) => api.upload(id, acc, queued));
+      } else if (openPickerAfter) {
+        setTimeout(() => pickerRef.current?.click(), 50);
+      }
+    }
     return ok;
   };
-  // the home page comes first; the rules and upload follow once a review is started
-  const home = !!session && !!active && !started && !session.versions.length && !session.busy;
+
   const desk = !!session?.upload;
   const dark = theme === "dark";
+  const showRules = (mustConfirm || rules) && !!active;
 
   return (
-    <div className={`app ${desk ? "reviewing" : ""} ${drawer ? "drawer-open" : ""}`}
+    <div className={`app ${desk ? "reviewing" : "canvas-mode"} ${drawer ? "drawer-open" : ""}`}
       onDragOver={(e) => { e.preventDefault(); setDragging(true); }}
       onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) setDragging(false); }}
       onDrop={(e) => { e.preventDefault(); setDragging(false); const f = e.dataTransfer.files[0]; if (f) upload(f); }}>
+      <i className="blob a" aria-hidden="true" />
+      <i className="blob b" aria-hidden="true" />
+
       <div className="main">
         <header className="topbar">
           <button type="button" className="home-button" onClick={() => open(account, { fresh: true })} disabled={!account}
-            title="Home" aria-label="Home">
+            title="New chat" aria-label="New chat">
             <Icon name="check" size={16} />
           </button>
           <div className="title">
@@ -200,22 +227,22 @@ export default function App() {
               </span>
             )}
           </div>
-          {desk && !rules && (
+          {desk && !showRules && (
             <div className="panes">
               <button type="button" className={view === "chat" ? "on" : ""} onClick={() => setView("chat")}>Chat</button>
               <button type="button" className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Review</button>
             </div>
           )}
-          {!home && (
-            <button type="button" className="button new-top" onClick={() => open(account, { fresh: true })} disabled={!account}>
+          {(desk || (session?.messages?.length ?? 0) > 1) && (
+            <button type="button" className="button ghost new-top" onClick={() => open(account, { fresh: true })} disabled={!account}>
               <Icon name="plus" size={16} /> <span>New review</span>
             </button>
           )}
           <History account={account} current={session?.id} onPick={(id) => open(account, { sessionId: id })} />
-          {!home && <button type="button" className={`button ghost rules-button ${rules ? "on" : ""}`} disabled={!active || mustConfirm}
-            aria-pressed={rules} onClick={() => setRules(!rules)}>
-            <Icon name={rules ? "close" : "check"} size={16} /> <span>{rules ? "Close rules" : "Rules"}</span>
-          </button>}
+          <button type="button" className={`button ghost rules-button ${showRules ? "on" : ""}`} disabled={!active}
+            aria-pressed={showRules} onClick={() => (showRules ? closeRules() : setRules(true))}>
+            <Icon name={showRules ? "close" : "check"} size={16} /> <span>{showRules ? "Close rules" : "Rules"}</span>
+          </button>
           <button type="button" className="button ghost brand-button" onClick={() => setDrawer(!drawer)} disabled={!active}
             aria-expanded={drawer}>
             <Icon name="brand" size={16} /> <span>Brand profile</span>
@@ -224,11 +251,36 @@ export default function App() {
             title={`Switch to ${dark ? "light" : "dark"} mode`} aria-label={`Switch to ${dark ? "light" : "dark"} mode`}>
             <Icon name={dark ? "sun" : "moon"} />
           </button>
+          {info?.auth?.user && (
+            <div className="flex items-center gap-2 pl-2 border-l border-[var(--line)]">
+              {info.auth.user.picture && (
+                <img src={info.auth.user.picture} alt="" className="w-7 h-7 rounded-full border border-[var(--line)] object-cover" />
+              )}
+              <span className="hidden md:inline text-xs font-medium text-[var(--soft)] max-w-[120px] truncate" title={info.auth.user.email}>
+                {info.auth.user.name}
+              </span>
+              <button type="button" className="button ghost text-xs px-2.5 py-1"
+                onClick={async () => { await api.logout(); setLocked("google"); }}>
+                Sign out
+              </button>
+            </div>
+          )}
         </header>
 
         <main className={desk ? "with-desk" : "solo"} data-view={view}>
-          <Chat key={`chat-${session?.id ?? account}`} session={session} account={active} ai={info?.ai ?? true}
-            sending={sending && sending.id === session?.id ? sending.text : null} error={error} onSend={send} onFile={upload}
+          <Chat key={`chat-${session?.id ?? account}`}
+            accounts={info?.accounts ?? []}
+            session={session}
+            account={active}
+            ai={info?.ai ?? true}
+            sending={sending && sending.id === session?.id ? sending.text : null}
+            error={error}
+            onSelectAccount={(id) => { if (id !== account) open(id); }}
+            onOpenRules={() => setRules(true)}
+            onRequestUpload={requestUpload}
+            pickerRef={pickerRef}
+            onSend={send}
+            onFile={upload}
             onOpenReview={(v, f) => { setVersion(v); setFocus(f ?? null); setView("review"); }} />
           {desk && (
             <Desk key={`desk-${session.id}`} session={session} version={version}
@@ -241,13 +293,9 @@ export default function App() {
               onWebsite={(there) => act(null, (id, acc) => api.website(id, acc, version, there))}
               onWording={(changes) => act(null, (id, acc) => api.wording(id, acc, version, changes))} />
           )}
-          {home && (
-            <Home accounts={info.accounts} account={active} onStart={() => setStarted(true)}
-              onSelect={(id) => { if (id !== account) open(id); }} />
-          )}
-          {!home && (mustConfirm || rules) && active && (
-            <Rules key={`rules-${session?.id ?? account}`} account={active} required={mustConfirm} error={error}
-              onSave={session ? saveRules : null} />
+          {showRules && (
+            <Rules key={`rules-${session?.id ?? account}`} account={active} required={needConfirm} error={error}
+              onSave={session ? saveRules : null} onClose={closeRules} />
           )}
           <BrandPanel key={`brand-${account}`} account={active} onClose={() => setDrawer(false)} />
         </main>
@@ -255,6 +303,26 @@ export default function App() {
 
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
       {dragging && <div className="dropveil">{active ? `Drop to review for ${active.name}` : "Drop to review"}</div>}
+    </div>
+  );
+}
+
+function GoogleSignIn() {
+  return (
+    <div className="min-h-screen flex items-center justify-center p-6 relative overflow-hidden">
+      <i className="blob a" aria-hidden="true" />
+      <i className="blob b" aria-hidden="true" />
+      <div className="relative z-10 w-full max-w-sm rounded-3xl bg-[var(--surface)] border border-[var(--line)] p-8 text-center shadow-[var(--shadow-lg)]">
+        <h1 className="canvas-title text-2xl font-extrabold mb-2">Creative Review Agent</h1>
+        <p className="text-sm text-[var(--soft)] mb-6">Sign in with your Google account to review client creatives.</p>
+        <a href="/api/auth/login"
+          className="inline-flex items-center justify-center gap-3 w-full rounded-full py-3 px-5 font-semibold text-white bg-gradient-to-r from-[#5a3df0] to-[#e2557a] shadow-lg hover:brightness-105 transition">
+          <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
+            <path fill="#fff" d="M21.35 11.1h-9.17v2.73h6.51c-.33 3.81-3.5 5.44-6.5 5.44C8.36 19.27 5 16.25 5 12c0-4.1 3.2-7.27 7.2-7.27 3.09 0 4.9 1.97 4.9 1.97L19 4.72S16.56 2 12.1 2C6.42 2 2.03 6.8 2.03 12c0 5.05 4.13 10 10.22 10 5.35 0 9.25-3.67 9.25-9.09 0-1.15-.15-1.81-.15-1.81Z" />
+          </svg>
+          Continue with Google
+        </a>
+      </div>
     </div>
   );
 }

@@ -7,32 +7,55 @@ from collections import Counter
 import fitz
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from agent import accounts, chat, config, intake, llm, report, store
+from agent import accounts, auth, celery_app, chat, config, db, intake, llm, report, store
 from agent.knowledge import CATEGORIES, Knowledge
 
 WEB = config.ROOT / "web" / "dist"
 app = FastAPI(title="Creative Review Agent", docs_url=None, redoc_url=None, openapi_url=None)
-if not config.APP_ACCESS_CODE:
+if not (config.APP_ACCESS_CODE or auth.google_enabled()):
     # without a login, only answer to local addresses (blocks DNS rebinding)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+
+@app.on_event("startup")
+def _startup():
+    if db.enabled():
+        db.init_db()
 
 
 def _token():
     return hashlib.sha256(("creative-review:" + config.APP_ACCESS_CODE).encode()).hexdigest()
 
 
+def _redirect_uri(request: Request) -> str:
+    if config.GOOGLE_REDIRECT_URI:
+        return config.GOOGLE_REDIRECT_URI
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
+    return f"{proto}://{host}/api/auth/callback"
+
+
+_AUTH_OPEN = {"/api/login", "/api/auth/login", "/api/auth/callback", "/api/auth/logout", "/api/health"}
+
+
 @app.middleware("http")
 async def guard(request: Request, call_next):
     path = request.url.path
+    request.state.user = None
     if path.startswith("/api/"):
         if request.method != "GET" and request.headers.get("x-requested-with") != "creative-review":
             return JSONResponse({"detail": "Request refused."}, 403)  # stops other websites posting here
-        if config.APP_ACCESS_CODE and path != "/api/login" \
+        if auth.google_enabled():
+            user = auth.read_session(request.cookies.get("cr_user", ""))
+            request.state.user = user
+            if path not in _AUTH_OPEN and not user:
+                return JSONResponse({"detail": "Sign in with Google to continue.", "auth": "google"}, 401)
+        elif config.APP_ACCESS_CODE and path not in _AUTH_OPEN \
                 and not hmac.compare_digest(request.cookies.get("access", ""), _token()):
             return JSONResponse({"detail": "Access code required."}, 401)
     response = await call_next(request)
@@ -132,6 +155,44 @@ def _version(session, version):
     return session["versions"][version - 1]
 
 
+@app.get("/api/health")
+def health():
+    return {"ok": True, "database": db.enabled(), "celery": celery_app.enabled(), "google_auth": auth.google_enabled()}
+
+
+@app.get("/api/auth/login")
+def auth_login(request: Request):
+    if not auth.google_enabled():
+        raise HTTPException(404, "Google sign-in is not configured.")
+    state = auth.sign_state()
+    response = RedirectResponse(auth.authorize_url(_redirect_uri(request), state))
+    response.set_cookie("oauth_state", state, httponly=True, samesite="lax", max_age=600)
+    return response
+
+
+@app.get("/api/auth/callback")
+def auth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if not auth.google_enabled():
+        raise HTTPException(404, "Google sign-in is not configured.")
+    if error or not code or not auth.verify_state(state, request.cookies.get("oauth_state", "")):
+        raise HTTPException(400, "Google sign-in could not be verified.")
+    try:
+        user = auth.exchange_code(code, _redirect_uri(request))
+    except auth.AuthError as exc:
+        raise HTTPException(403, str(exc))
+    response = RedirectResponse("/")
+    response.delete_cookie("oauth_state")
+    response.set_cookie("cr_user", auth.sign_session(user), httponly=True, samesite="lax", max_age=auth.SESSION_MAX_AGE)
+    return response
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("cr_user")
+    return response
+
+
 @app.post("/api/login")
 def login(body: Login):
     if config.APP_ACCESS_CODE and not hmac.compare_digest(body.code.encode(), config.APP_ACCESS_CODE.encode()):
@@ -142,9 +203,22 @@ def login(body: Login):
 
 
 @app.get("/api/info")
-def info():
-    return {"ai": llm.available(), "model": config.OPENROUTER_MODEL if llm.available() else None,
-            "accounts": [_public(a) for a in accounts.list_accounts()], "max_mb": config.MAX_UPLOAD_MB}
+def info(request: Request):
+    return {
+        "ai": llm.available(),
+        "model": config.OPENROUTER_MODEL if llm.available() else None,
+        "accounts": [_public(a) for a in accounts.list_accounts()],
+        "max_mb": config.MAX_UPLOAD_MB,
+        "auth": {
+            "google": auth.google_enabled(),
+            "access_code": bool(config.APP_ACCESS_CODE),
+            "user": getattr(request.state, "user", None),
+        },
+        "stack": {
+            "database": "postgresql" if db.enabled() else "local-json",
+            "queue": "celery-redis" if celery_app.enabled() else "local-thread",
+        },
+    }
 
 
 @app.get("/api/accounts/{account_id}/logo")
@@ -233,8 +307,9 @@ def example(account_id: str, asset_id: str):
 
 
 @app.post("/api/session")
-def create(account: str = ""):
-    return chat.start(_account(account)["slug"])
+def create(request: Request, account: str = ""):
+    user = getattr(request.state, "user", None)
+    return chat.start(_account(account)["slug"], user_email=user["email"] if user else None)
 
 
 @app.get("/api/session/{session_id}")
@@ -381,6 +456,6 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    if args.host not in ("127.0.0.1", "localhost") and not config.APP_ACCESS_CODE:
-        raise SystemExit("Set APP_ACCESS_CODE in .env before sharing the app on the network.")
+    if args.host not in ("127.0.0.1", "localhost") and not (config.APP_ACCESS_CODE or auth.google_enabled()):
+        raise SystemExit("Set GOOGLE_CLIENT_ID/SECRET or APP_ACCESS_CODE in .env before sharing the app on the network.")
     uvicorn.run(app, host=args.host, port=args.port)

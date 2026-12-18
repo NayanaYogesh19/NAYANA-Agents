@@ -633,6 +633,44 @@ class AccountTests(Base):
         self.assertEqual(self.http.get("/api/accounts/OTH/logo").status_code, 404)
 
 
+class StackTests(Base):
+    def setUp(self):
+        super().setUp()
+        import server
+        self.http = TestClient(server.app)
+
+    def test_health_reports_stack_status(self):
+        res = self.http.get("/api/health")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("database", res.json())
+        self.assertIn("celery", res.json())
+        self.assertIn("google_auth", res.json())
+
+    def test_google_oauth_guards_api_and_accepts_signed_session(self):
+        from agent import auth
+        with mock.patch.object(config, "GOOGLE_CLIENT_ID", "cid"), \
+                mock.patch.object(config, "GOOGLE_CLIENT_SECRET", "csec"):
+            denied = self.http.get("/api/info")
+            self.assertEqual(denied.status_code, 401)
+            self.assertEqual(denied.json()["auth"], "google")
+            login = self.http.get("/api/auth/login", follow_redirects=False)
+            self.assertEqual(login.status_code, 307)
+            self.assertIn("accounts.google.com", login.headers["location"])
+            token = auth.sign_session({"email": "dev@trilliant.test", "name": "Dev", "picture": ""})
+            self.http.cookies.set("cr_user", token)
+            allowed = self.http.get("/api/info")
+            self.assertEqual(allowed.status_code, 200)
+            self.assertEqual(allowed.json()["auth"]["user"]["email"], "dev@trilliant.test")
+
+    def test_celery_enqueue_used_when_broker_enabled(self):
+        from agent import celery_app, chat, store
+        session = store.new_session("demo", "DEM")
+        with mock.patch.object(celery_app, "enabled", return_value=True), \
+                mock.patch.object(celery_app, "enqueue_review") as enq:
+            chat._run(session)
+        enq.assert_called_once_with(session["id"])
+
+
 def load_script():
     spec = importlib.util.spec_from_file_location("manage_account", Path("scripts/manage_account.py").resolve())
     module = importlib.util.module_from_spec(spec)
